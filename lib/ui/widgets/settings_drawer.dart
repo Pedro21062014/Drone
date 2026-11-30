@@ -51,11 +51,10 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
     return Align(
       alignment: Alignment.centerRight,
       child: Material(
-        color: Colors.transparent,
-        child: Container(
+        color: const Color(0xF7111318),
+        child: SizedBox(
           width: MediaQuery.of(context).size.width * 0.56,
           height: double.infinity,
-          color: const Color(0xEB0E1015),
           child: Column(
             children: [
               // 5 abas fixas no topo com sublinhado branco (exatamente como pág. 8)

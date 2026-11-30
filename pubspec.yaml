@@ -63,6 +63,8 @@ flutter:
   uses-material-design: true
   assets:
     - assets/icon/app_icon.png
+    - assets/images/l900_studio_render.jpg
+    - assets/images/sim_aerial_scene.jpg
 
   # To add assets to your application, add an assets section, like this:
   # assets:

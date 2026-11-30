@@ -109,8 +109,8 @@ class DjiTopBatteryBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final batt = (snapshot.currentBatteryPercent / 100.0).clamp(0.0, 1.0);
-    final rth = (snapshot.requiredRthBatteryPercent / 100.0).clamp(0.0, 1.0);
-    const crit = 0.20;
+    final rth = math.max(0.24, (snapshot.requiredRthBatteryPercent / 100.0)).clamp(0.0, 1.0);
+    const crit = 0.10;
 
     return LayoutBuilder(
       builder: (context, constraints) {

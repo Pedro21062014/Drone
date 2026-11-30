@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
-import 'package:latlong2/latlong.dart';
+import 'package:latlong2/latlong.dart' hide Path;
 import '../../core/models/drone_telemetry.dart';
 import '../../core/theme/dji_theme.dart';
 
@@ -127,19 +127,25 @@ class _MiniMapView extends StatelessWidget {
         .map((p) => LatLng(p[0], p[1]))
         .toList();
 
-    return FlutterMap(
-      options: MapOptions(
-        initialCenter: dronePos,
-        initialZoom: 16.5,
-        interactionOptions: const InteractionOptions(
-          flags: InteractiveFlag.none,
-        ),
-      ),
+    return Stack(
+      fit: StackFit.expand,
       children: [
-        TileLayer(
-          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-          userAgentPackageName: 'com.skyfly.l900',
-        ),
+        // Fundo cartográfico elegante enquanto os tiles OSM carregam ou offline
+        CustomPaint(painter: _OfflineMapBackdropPainter()),
+        FlutterMap(
+          options: MapOptions(
+            initialCenter: dronePos,
+            initialZoom: 16.5,
+            backgroundColor: Colors.transparent,
+            interactionOptions: const InteractionOptions(
+              flags: InteractiveFlag.none,
+            ),
+          ),
+          children: [
+            TileLayer(
+              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+              userAgentPackageName: 'com.skyfly.l900',
+            ),
         if (trailPoints.length >= 2)
           PolylineLayer(
             polylines: [
@@ -188,8 +194,44 @@ class _MiniMapView extends StatelessWidget {
           ],
         ),
       ],
+    ),
+      ],
     );
   }
+}
+
+class _OfflineMapBackdropPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Fundo verde-claro cartográfico estilo DJI Fly (Pág. 4)
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()..color = const Color(0xFFD5E4C8),
+    );
+    // Rio azul suave atravessando o mapa
+    final river = Path()
+      ..moveTo(size.width * 0.15, size.height)
+      ..quadraticBezierTo(
+          size.width * 0.45, size.height * 0.55, size.width * 0.85, 0);
+    canvas.drawPath(
+      river,
+      Paint()
+        ..color = const Color(0xFF9AC5E8)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 14,
+    );
+    // Vias sutis
+    final road = Paint()
+      ..color = Colors.white70
+      ..strokeWidth = 2.0;
+    canvas.drawLine(
+        Offset(0, size.height * 0.35), Offset(size.width, size.height * 0.6), road);
+    canvas.drawLine(
+        Offset(size.width * 0.25, 0), Offset(size.width * 0.65, size.height), road);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class _AttitudeRadarView extends StatelessWidget {

@@ -69,7 +69,7 @@ class _DualVirtualJoysticksState extends State<DualVirtualJoysticks> {
     };
 
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 16),
+      padding: const EdgeInsets.symmetric(horizontal: 178, vertical: 10),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
