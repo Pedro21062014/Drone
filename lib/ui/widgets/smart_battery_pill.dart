@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 import '../../core/managers/smart_battery_rth_manager.dart';
 import '../../core/theme/dji_theme.dart';
 
-/// Indicador numérico de bateria na barra superior direita do DJI Fly:
-/// Círculo fino verde com a porcentagem dentro + autonomia estimada (ex: (83) 36'52").
+/// Indicador de bateria idêntico ao DJI Fly (Pág. 4 do PDF):
+/// Arco circular fino de progresso com a porcentagem dentro + tempo restante em verde.
 class SmartBatteryPill extends StatelessWidget {
   final SmartBatteryRthSnapshot snapshot;
   final VoidCallback? onTap;
@@ -26,11 +26,11 @@ class SmartBatteryPill extends StatelessWidget {
     final pct = snapshot.currentBatteryPercent.clamp(0.0, 100.0);
     final reqPct = snapshot.requiredRthBatteryPercent.clamp(0.0, 100.0);
 
-    Color accent = DjiTheme.djiGreen;
+    Color accent = const Color(0xFF2EE06E);
     if (snapshot.alertLevel == SmartBatteryAlertLevel.yellowWarning) {
-      accent = DjiTheme.djiYellow;
+      accent = const Color(0xFFFFCA28);
     } else if (snapshot.alertLevel == SmartBatteryAlertLevel.criticalAutoRth) {
-      accent = DjiTheme.djiRed;
+      accent = const Color(0xFFFF3B30);
     }
 
     return GestureDetector(
@@ -40,7 +40,7 @@ class SmartBatteryPill extends StatelessWidget {
             final retMin = (snapshot.estimatedReturnSeconds / 60).ceil();
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                backgroundColor: const Color(0xE6101218),
+                backgroundColor: const Color(0xEB10131A),
                 duration: const Duration(seconds: 3),
                 content: Text(
                   'Restante: $remMin min | Retorno (RTH) exige: $retMin min / ${reqPct.toStringAsFixed(0)}% • ${snapshot.currentVoltage.toStringAsFixed(2)}V (2S)',
@@ -52,22 +52,25 @@ class SmartBatteryPill extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Círculo estilo DJI Fly com o número da bateria dentro
-          Container(
-            width: 24,
-            height: 24,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: accent.withValues(alpha: 0.16),
-              border: Border.all(color: accent, width: 1.6),
-            ),
-            alignment: Alignment.center,
-            child: Text(
-              pct.toStringAsFixed(0),
-              style: TextStyle(
+          // Anel circular estilo DJI Fly (arco proporcional à carga + número limpo)
+          SizedBox(
+            width: 26,
+            height: 26,
+            child: CustomPaint(
+              painter: _DjiBatteryRingPainter(
+                progress: pct / 100.0,
                 color: accent,
-                fontSize: 10,
-                fontWeight: FontWeight.w800,
+              ),
+              child: Center(
+                child: Text(
+                  pct.toStringAsFixed(0),
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    height: 1.0,
+                  ),
+                ),
               ),
             ),
           ),
@@ -76,19 +79,20 @@ class SmartBatteryPill extends StatelessWidget {
             _formatMinSec(snapshot.estimatedTotalRemainingSeconds),
             style: TextStyle(
               color: accent,
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              shadows: const [Shadow(blurRadius: 4, color: Colors.black)],
+              fontSize: 13.5,
+              fontWeight: FontWeight.w500,
+              letterSpacing: 0.2,
+              shadows: const [Shadow(blurRadius: 4, color: Colors.black87)],
             ),
           ),
-          const SizedBox(width: 4),
+          const SizedBox(width: 5),
           Text(
             '${snapshot.currentVoltage.toStringAsFixed(1)}V',
             style: const TextStyle(
-              color: Colors.white70,
+              color: Colors.white60,
               fontSize: 10,
-              fontWeight: FontWeight.w500,
-              shadows: [Shadow(blurRadius: 4, color: Colors.black)],
+              fontWeight: FontWeight.w400,
+              shadows: [Shadow(blurRadius: 4, color: Colors.black87)],
             ),
           ),
         ],
@@ -97,10 +101,58 @@ class SmartBatteryPill extends StatelessWidget {
   }
 }
 
-/// Linha fina horizontal estilo DJI Fly posicionada logo abaixo da barra superior:
-/// - Verde: bateria livre para voar
-/// - Amarelo + marcador [H]: porcentagem comprometida para retornar ao Home (RTH)
-/// - Vermelho: reserva crítica de pouso forçado (20%)
+class _DjiBatteryRingPainter extends CustomPainter {
+  final double progress;
+  final Color color;
+
+  _DjiBatteryRingPainter({required this.progress, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final radius = size.width / 2 - 1.5;
+
+    // Fundo sutil do círculo
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()..color = Colors.black.withValues(alpha: 0.35),
+    );
+
+    // Trilho cinza fino
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..color = Colors.white24
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+
+    // Arco de carga colorido
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: radius),
+      -math.pi / 2,
+      2 * math.pi * progress.clamp(0.0, 1.0),
+      false,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.9
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _DjiBatteryRingPainter oldDelegate) =>
+      oldDelegate.progress != progress || oldDelegate.color != color;
+}
+
+/// Barrinha horizontal inteligente de bateria estilo DJI:
+/// - Linha ultra-fina contínua logo abaixo da barra superior
+/// - Trecho vermelho (pouso forçado 10%) + bolinha vermelha
+/// - Trecho amarelo brilhante (energia necessária para voltar ao Home) + selo [H] amarelo
+/// - Trecho verde (autonomia livre) + ponto branco brilhante na carga atual
 class DjiTopBatteryBar extends StatelessWidget {
   final SmartBatteryRthSnapshot snapshot;
 
@@ -109,56 +161,89 @@ class DjiTopBatteryBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final batt = (snapshot.currentBatteryPercent / 100.0).clamp(0.0, 1.0);
-    final rth = math.max(0.24, (snapshot.requiredRthBatteryPercent / 100.0)).clamp(0.0, 1.0);
+    final rth =
+        math.max(0.24, (snapshot.requiredRthBatteryPercent / 100.0)).clamp(0.0, 1.0);
     const crit = 0.10;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.maxWidth;
-        final hPos = (w * math.min(batt, rth)).clamp(10.0, w - 10.0);
+        final battX = (w * batt).clamp(6.0, w - 6.0);
+        final rthX = (w * math.min(batt, rth)).clamp(14.0, w - 14.0);
+        final critX = (w * math.min(batt, crit)).clamp(4.0, w - 4.0);
 
         return SizedBox(
-          height: 14,
+          height: 16,
           width: w,
           child: Stack(
             alignment: Alignment.centerLeft,
             children: [
-              // Trilho de fundo translúcido
+              // Trilho cinza ultra-fino (100%)
               Container(
-                height: 3,
+                height: 2,
                 width: w,
-                color: Colors.white12,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(1),
+                ),
               ),
-              // Carga atual (Verde)
+              // Trecho Verde (autonomia livre de voo)
               Container(
-                height: 3,
-                width: w * batt,
-                color: DjiTheme.djiGreen,
+                height: 2.5,
+                width: battX,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF2EE06E),
+                  borderRadius: BorderRadius.circular(2),
+                  boxShadow: [
+                    BoxShadow(
+                      color: const Color(0xFF2EE06E).withValues(alpha: 0.45),
+                      blurRadius: 4,
+                    ),
+                  ],
+                ),
               ),
-              // Trecho comprometido com RTH (Barrinha Amarela)
+              // Trecho Amarelo (energia comprometida para voltar ao Home - RTH)
               Container(
-                height: 3.5,
-                width: w * math.min(batt, rth),
-                color: DjiTheme.djiYellow,
+                height: 2.8,
+                width: rthX,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFCA28),
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-              // Trecho crítico de pouso forçado (Vermelho)
+              // Trecho Vermelho (reserva crítica de pouso forçado)
               Container(
-                height: 3.5,
-                width: w * math.min(batt, crit),
-                color: DjiTheme.djiRed,
+                height: 2.8,
+                width: critX,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFF3B30),
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-              // Marcador amarelo "H" exatamente no ponto onde o Auto-RTH dispara
+              // Ponto vermelho no limite crítico
               Positioned(
-                left: hPos - 7,
+                left: critX - 3,
                 child: Container(
-                  width: 14,
-                  height: 14,
-                  decoration: BoxDecoration(
-                    color: DjiTheme.djiYellow,
+                  width: 6,
+                  height: 6,
+                  decoration: const BoxDecoration(
+                    color: Color(0xFFFF3B30),
                     shape: BoxShape.circle,
-                    border: Border.all(color: Colors.black, width: 1),
+                  ),
+                ),
+              ),
+              // Selo amarelo [H] no ponto exato onde dispara o Auto-RTH
+              Positioned(
+                left: rthX - 7.5,
+                child: Container(
+                  width: 15,
+                  height: 15,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFFCA28),
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.black87, width: 1.2),
                     boxShadow: const [
-                      BoxShadow(color: Colors.black54, blurRadius: 3),
+                      BoxShadow(color: Colors.black54, blurRadius: 4),
                     ],
                   ),
                   alignment: Alignment.center,
@@ -168,7 +253,30 @@ class DjiTopBatteryBar extends StatelessWidget {
                       color: Colors.black,
                       fontSize: 8.5,
                       fontWeight: FontWeight.w900,
+                      height: 1.0,
                     ),
+                  ),
+                ),
+              ),
+              // Ponto branco brilhante marcando a carga atual exata (estilo DJI)
+              Positioned(
+                left: battX - 4,
+                child: Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: snapshot.alertLevel ==
+                              SmartBatteryAlertLevel.normal
+                          ? const Color(0xFF2EE06E)
+                          : DjiTheme.djiYellow,
+                      width: 1.5,
+                    ),
+                    boxShadow: const [
+                      BoxShadow(color: Colors.black54, blurRadius: 3),
+                    ],
                   ),
                 ),
               ),

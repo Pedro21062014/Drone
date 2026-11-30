@@ -2,8 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/models/flight_settings.dart';
 import '../../core/protocol/drone_protocol_adapter.dart';
-import '../../core/theme/dji_theme.dart';
 
+/// Joysticks Virtuais redesenhados no estilo minimalista do DJI Virtual Flight:
+/// - Vidro translúcido ultra-limpo com anel duplo fino e eixos em cruz sutis
+/// - Ícones vetoriais limpos (sem textos poluídos ou caracteres quebrados)
+/// - Knob branco fosco com borda nítida e brilho azul DJI ao tocar
 class DualVirtualJoysticks extends StatefulWidget {
   final StickMode stickMode;
   final ValueChanged<ControlInput> onChanged;
@@ -19,13 +22,13 @@ class DualVirtualJoysticks extends StatefulWidget {
 }
 
 class _DualVirtualJoysticksState extends State<DualVirtualJoysticks> {
-  Offset _left = Offset.zero; // x: -1..1, y: -1..1 (cima positivo)
+  Offset _left = Offset.zero;
   Offset _right = Offset.zero;
 
   void _emit() {
     late double throttle, yaw, pitch, roll;
     switch (widget.stickMode) {
-      case StickMode.mode2: // Padrão mundial
+      case StickMode.mode2:
         throttle = _left.dy;
         yaw = _left.dx;
         pitch = _right.dy;
@@ -57,37 +60,23 @@ class _DualVirtualJoysticksState extends State<DualVirtualJoysticks> {
 
   @override
   Widget build(BuildContext context) {
-    final leftLabels = switch (widget.stickMode) {
-      StickMode.mode2 => ('SUBIR', 'DESCER', 'GIRAR ←', 'GIRAR →'),
-      StickMode.mode1 => ('FRENTE', 'TRÁS', 'GIRAR ←', 'GIRAR →'),
-      StickMode.mode3 => ('SUBIR', 'DESCER', 'ESQ', 'DIR'),
-    };
-    final rightLabels = switch (widget.stickMode) {
-      StickMode.mode2 => ('FRENTE', 'TRÁS', 'ESQ', 'DIR'),
-      StickMode.mode1 => ('SUBIR', 'DESCER', 'ESQ', 'DIR'),
-      StickMode.mode3 => ('FRENTE', 'TRÁS', 'GIRAR ←', 'GIRAR →'),
-    };
-
+    final isMode2 = widget.stickMode == StickMode.mode2;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 178, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 185, vertical: 12),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          _SingleStickPad(
-            topLabel: leftLabels.$1,
-            bottomLabel: leftLabels.$2,
-            leftLabel: leftLabels.$3,
-            rightLabel: leftLabels.$4,
+          _DjiStickPad(
+            isYawOnHorizontal: widget.stickMode != StickMode.mode3,
+            isAltitudeOnVertical: isMode2 || widget.stickMode == StickMode.mode3,
             onStickChanged: (val) {
               _left = val;
               _emit();
             },
           ),
-          _SingleStickPad(
-            topLabel: rightLabels.$1,
-            bottomLabel: rightLabels.$2,
-            leftLabel: rightLabels.$3,
-            rightLabel: rightLabels.$4,
+          _DjiStickPad(
+            isYawOnHorizontal: widget.stickMode == StickMode.mode3,
+            isAltitudeOnVertical: widget.stickMode == StickMode.mode1,
             onStickChanged: (val) {
               _right = val;
               _emit();
@@ -99,43 +88,38 @@ class _DualVirtualJoysticksState extends State<DualVirtualJoysticks> {
   }
 }
 
-class _SingleStickPad extends StatefulWidget {
-  final String topLabel;
-  final String bottomLabel;
-  final String leftLabel;
-  final String rightLabel;
+class _DjiStickPad extends StatefulWidget {
+  final bool isYawOnHorizontal;
+  final bool isAltitudeOnVertical;
   final ValueChanged<Offset> onStickChanged;
 
-  const _SingleStickPad({
-    required this.topLabel,
-    required this.bottomLabel,
-    required this.leftLabel,
-    required this.rightLabel,
+  const _DjiStickPad({
+    required this.isYawOnHorizontal,
+    required this.isAltitudeOnVertical,
     required this.onStickChanged,
   });
 
   @override
-  State<_SingleStickPad> createState() => _SingleStickPadState();
+  State<_DjiStickPad> createState() => _DjiStickPadState();
 }
 
-class _SingleStickPadState extends State<_SingleStickPad> {
-  static const double _radius = 58.0;
-  Offset _knob = Offset.zero; // em pixels dentro do círculo
+class _DjiStickPadState extends State<_DjiStickPad> {
+  static const double _radius = 54.0;
+  static const double _knobSize = 38.0;
+  Offset _knob = Offset.zero;
   bool _active = false;
 
   void _updateFromLocal(Offset localPos) {
-    final center = const Offset(_radius, _radius);
+    const center = Offset(_radius, _radius);
+    const maxTravel = _radius - (_knobSize / 2) - 2;
     var delta = localPos - center;
-    final dist = delta.distance;
-    if (dist > _radius - 16) {
-      delta = Offset.fromDirection(delta.direction, _radius - 16);
+    if (delta.distance > maxTravel) {
+      delta = Offset.fromDirection(delta.direction, maxTravel);
     }
     setState(() {
       _knob = delta;
       _active = true;
     });
-    final maxTravel = _radius - 16;
-    // y invertido para cima = +1.0
     widget.onStickChanged(
       Offset(
         (delta.dx / maxTravel).clamp(-1.0, 1.0),
@@ -154,6 +138,8 @@ class _SingleStickPadState extends State<_SingleStickPad> {
 
   @override
   Widget build(BuildContext context) {
+    final accent = _active ? const Color(0xFF1A96FF) : Colors.white;
+
     return GestureDetector(
       onPanStart: (d) {
         HapticFeedback.selectionClick();
@@ -162,80 +148,95 @@ class _SingleStickPadState extends State<_SingleStickPad> {
       onPanUpdate: (d) => _updateFromLocal(d.localPosition),
       onPanEnd: (_) => _reset(),
       onPanCancel: _reset,
-      child: Container(
+      child: SizedBox(
         width: _radius * 2,
         height: _radius * 2,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: DjiTheme.hudGlass.withValues(alpha: _active ? 0.65 : 0.35),
-          border: Border.all(
-            color: _active ? DjiTheme.primaryBlue : Colors.white24,
-            width: 1.5,
-          ),
-        ),
         child: Stack(
           alignment: Alignment.center,
           children: [
-            // Mira central
-            Container(
-              width: 6,
-              height: 6,
-              decoration: const BoxDecoration(
-                color: Colors.white24,
-                shape: BoxShape.circle,
+            // Base vetorial estilo DJI (anel duplo fino + cruz de precisão + vetor)
+            CustomPaint(
+              size: const Size(_radius * 2, _radius * 2),
+              painter: _DjiStickBasePainter(
+                knobOffset: _knob,
+                active: _active,
+              ),
+            ),
+
+            // 4 ícones direcionais minimalistas (sem texto poluindo)
+            Positioned(
+              top: 6,
+              child: Icon(
+                widget.isAltitudeOnVertical
+                    ? Icons.keyboard_double_arrow_up
+                    : Icons.keyboard_arrow_up,
+                color: Colors.white.withValues(alpha: _active ? 0.85 : 0.48),
+                size: 15,
               ),
             ),
             Positioned(
-              top: 5,
-              child: Text(
-                widget.topLabel,
-                style: const TextStyle(color: Colors.white54, fontSize: 8),
+              bottom: 6,
+              child: Icon(
+                widget.isAltitudeOnVertical
+                    ? Icons.keyboard_double_arrow_down
+                    : Icons.keyboard_arrow_down,
+                color: Colors.white.withValues(alpha: _active ? 0.85 : 0.48),
+                size: 15,
               ),
             ),
             Positioned(
-              bottom: 5,
-              child: Text(
-                widget.bottomLabel,
-                style: const TextStyle(color: Colors.white54, fontSize: 8),
+              left: 6,
+              child: Icon(
+                widget.isYawOnHorizontal
+                    ? Icons.rotate_left
+                    : Icons.keyboard_arrow_left,
+                color: Colors.white.withValues(alpha: _active ? 0.85 : 0.48),
+                size: 14,
               ),
             ),
             Positioned(
-              left: 5,
-              child: Text(
-                widget.leftLabel,
-                style: const TextStyle(color: Colors.white54, fontSize: 8),
+              right: 6,
+              child: Icon(
+                widget.isYawOnHorizontal
+                    ? Icons.rotate_right
+                    : Icons.keyboard_arrow_right,
+                color: Colors.white.withValues(alpha: _active ? 0.85 : 0.48),
+                size: 14,
               ),
             ),
-            Positioned(
-              right: 5,
-              child: Text(
-                widget.rightLabel,
-                style: const TextStyle(color: Colors.white54, fontSize: 8),
-              ),
-            ),
-            // Knob móvel
+
+            // Knob minimalista estilo DJI Fly / Virtual Flight
             Transform.translate(
               offset: _knob,
               child: Container(
-                width: 42,
-                height: 42,
+                width: _knobSize,
+                height: _knobSize,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    colors: [
-                      _active ? DjiTheme.primaryBlue : Colors.white70,
-                      _active
-                          ? DjiTheme.primaryBlue.withValues(alpha: 0.4)
-                          : Colors.white24,
-                    ],
+                  color: _active
+                      ? const Color(0xFF1A96FF).withValues(alpha: 0.35)
+                      : Colors.white.withValues(alpha: 0.22),
+                  border: Border.all(
+                    color: accent.withValues(alpha: _active ? 0.95 : 0.85),
+                    width: 2.0,
                   ),
-                  border: Border.all(color: Colors.white70, width: 1.5),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.45),
-                      blurRadius: 8,
+                      color: _active
+                          ? const Color(0xFF1A96FF).withValues(alpha: 0.45)
+                          : Colors.black.withValues(alpha: 0.35),
+                      blurRadius: 10,
                     ),
                   ],
+                ),
+                alignment: Alignment.center,
+                child: Container(
+                  width: 10,
+                  height: 10,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: accent.withValues(alpha: 0.9),
+                  ),
                 ),
               ),
             ),
@@ -244,4 +245,77 @@ class _SingleStickPadState extends State<_SingleStickPad> {
       ),
     );
   }
+}
+
+class _DjiStickBasePainter extends CustomPainter {
+  final Offset knobOffset;
+  final bool active;
+
+  _DjiStickBasePainter({required this.knobOffset, required this.active});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final r = size.width / 2;
+
+    // Disco translúcido escuro muito suave
+    canvas.drawCircle(
+      center,
+      r - 1,
+      Paint()..color = Colors.black.withValues(alpha: active ? 0.32 : 0.20),
+    );
+
+    // Anel externo fino
+    canvas.drawCircle(
+      center,
+      r - 1,
+      Paint()
+        ..color = active
+            ? const Color(0xFF1A96FF).withValues(alpha: 0.75)
+            : Colors.white.withValues(alpha: 0.32)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+
+    // Anel interno sutil
+    canvas.drawCircle(
+      center,
+      r * 0.56,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.12)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.8,
+    );
+
+    // Eixos centrais finíssimos
+    final axisPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.12)
+      ..strokeWidth = 0.8;
+    canvas.drawLine(
+      Offset(center.dx - r * 0.52, center.dy),
+      Offset(center.dx + r * 0.52, center.dy),
+      axisPaint,
+    );
+    canvas.drawLine(
+      Offset(center.dx, center.dy - r * 0.52),
+      Offset(center.dx, center.dy + r * 0.52),
+      axisPaint,
+    );
+
+    // Linha vetorial ativa quando o piloto move o joystick
+    if (active && knobOffset.distance > 2) {
+      canvas.drawLine(
+        center,
+        center + knobOffset,
+        Paint()
+          ..color = const Color(0xFF1A96FF).withValues(alpha: 0.75)
+          ..strokeWidth = 2.0
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DjiStickBasePainter oldDelegate) =>
+      oldDelegate.knobOffset != knobOffset || oldDelegate.active != active;
 }
