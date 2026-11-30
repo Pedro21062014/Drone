@@ -66,7 +66,14 @@ class DroneController extends ChangeNotifier {
   LatLng? _lastKnownDroneLatLng;
   LatLng? _userLocation;
   bool _locationPermissionGranted = false;
+  bool _disposed = false;
   DateTime? _flightStartTime;
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
   double _flightMaxAlt = 0;
   double _flightMaxDist = 0;
 
@@ -109,7 +116,7 @@ class DroneController extends ChangeNotifier {
       if (permission == LocationPermission.denied ||
           permission == LocationPermission.deniedForever) {
         _locationPermissionGranted = false;
-        notifyListeners();
+        _safeNotify();
         return null;
       }
 
@@ -120,6 +127,7 @@ class DroneController extends ChangeNotifier {
           timeLimit: Duration(seconds: 8),
         ),
       );
+      if (_disposed) return _userLocation;
 
       final latLng = LatLng(pos.latitude, pos.longitude);
       _userLocation = latLng;
@@ -137,7 +145,7 @@ class DroneController extends ChangeNotifier {
           homeLongitude: pos.longitude,
         );
       }
-      notifyListeners();
+      _safeNotify();
       return latLng;
     } catch (_) {
       return _userLocation;
@@ -148,10 +156,11 @@ class DroneController extends ChangeNotifier {
     _flightLogs = await _storage.loadFlightLogs();
     _mediaItems = await _storage.loadMedia();
     final lastLoc = await _storage.loadLastKnownDroneLocation();
+    if (_disposed) return;
     if (lastLoc != null) {
       _lastKnownDroneLatLng = LatLng(lastLoc[0], lastLoc[1]);
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setConnectionMode(
@@ -199,10 +208,11 @@ class DroneController extends ChangeNotifier {
     }
 
     final ok = await _adapter.connect();
+    if (_disposed) return ok;
     if (ok) {
       _startControlLoop();
     }
-    notifyListeners();
+    _safeNotify();
     return ok;
   }
 
@@ -618,6 +628,7 @@ class DroneController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _controlLoopTimer?.cancel();
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();
