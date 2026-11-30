@@ -718,10 +718,34 @@ class DroneController extends ChangeNotifier {
   }
 
   Future<void> takeoff() => _adapter.takeoff();
-  Future<void> land() => _adapter.land();
-  Future<void> triggerRth() => _adapter.triggerRth();
+  Future<void> land() async {
+    _haltAutonomousTrackingForSafety();
+    await _adapter.land();
+  }
+
+  Future<void> triggerRth() async {
+    _haltAutonomousTrackingForSafety();
+    await _adapter.triggerRth();
+  }
+
   Future<void> cancelRth() => _adapter.cancelRth();
-  Future<void> emergencyStop() => _adapter.emergencyStop();
+
+  Future<void> emergencyStop() async {
+    _haltAutonomousTrackingForSafety();
+    await _adapter.emergencyStop();
+  }
+
+  void _haltAutonomousTrackingForSafety() {
+    _followMeTimer?.cancel();
+    if (_visualTrackingRunning || _visualFollowActive) {
+      _visualTrackingRunning = false;
+      _visualFollowActive = false;
+      _visualGuidance = const VisualTrackGuidance();
+      _rawStickInput = const ControlInput();
+      _adapter.sendControl(const ControlInput());
+      _safeNotify();
+    }
+  }
   Future<void> setHeadless(bool v) => _adapter.setHeadless(v);
   Future<void> setGpsMode(bool enabled) => _adapter.setGpsMode(enabled);
   Future<void> calibrateGyro() => _adapter.calibrateGyro();

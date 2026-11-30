@@ -36,6 +36,10 @@ android {
             signingConfig = signingConfigs.getByName("debug")
         }
     }
+
+    androidResources {
+        noCompress += "tflite"
+    }
 }
 
 kotlin {
@@ -50,4 +54,6 @@ flutter {
 
 dependencies {
     implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
+    implementation("com.google.mlkit:object-detection-custom:17.0.2")
+    implementation("com.google.mlkit:face-detection:16.1.7")
 }

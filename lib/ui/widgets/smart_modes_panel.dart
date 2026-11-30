@@ -62,16 +62,16 @@ class _SmartModesPanelState extends State<SmartModesPanel> {
             ),
             const Divider(color: Colors.white12),
 
-            // 1. Detecção de Corpos Humanos (Verde -> Vermelho)
+            // 1. Detecção de Pessoas & Carros (Verde -> Vermelho)
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              title: const Text('Detecção de Corpos Humanos',
+              title: const Text('Detecção Pessoas & Carros',
                   style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
               subtitle: Text(
                 locked != null
-                    ? 'Alvo #${locked.id} travado em VERMELHO (${locked.estimatedDistanceMeters.toStringAsFixed(1)}m)'
-                    : 'Segure (pressão longa) sobre um contorno verde p/ travar',
+                    ? '${locked.category == TrackTargetCategory.car ? 'Carro' : (locked.hasFace ? 'Rosto travado' : 'Pessoa')} #${locked.id} em VERMELHO (${locked.estimatedDistanceMeters.toStringAsFixed(1)}m • altura fixa)'
+                    : 'Reconhece rosto/carro • Segure o contorno verde p/ travar',
                 style: TextStyle(
                   fontSize: 10.5,
                   color: locked != null

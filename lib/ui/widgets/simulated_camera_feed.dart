@@ -338,9 +338,13 @@ class _DetectedBodiesPainter extends CustomPainter {
         body.normalizedRect.height * size.height,
       );
 
-      // No modo simulador, desenha silhueta humana nítida dentro do quadro para teste real
+      // No modo simulador, desenha silhueta nítida (pessoa ou carro) dentro do quadro
       if (drawSimulatedSilhouettes) {
-        _drawHumanSilhouette(canvas, rect, isLocked);
+        if (body.category == TrackTargetCategory.car) {
+          _drawCarSilhouette(canvas, rect, isLocked);
+        } else {
+          _drawHumanSilhouette(canvas, rect, isLocked);
+        }
       }
 
       // Preenchimento translúcido
@@ -349,7 +353,7 @@ class _DetectedBodiesPainter extends CustomPainter {
         Paint()..color = color.withValues(alpha: isLocked ? 0.14 : 0.08),
       );
 
-      // Linha contínua ao redor do corpo (verde se livre, vermelha se travado)
+      // Linha contínua ao redor do alvo (verde se livre, vermelha se travado)
       canvas.drawRRect(
         RRect.fromRectAndRadius(rect, const Radius.circular(6)),
         Paint()
@@ -357,6 +361,25 @@ class _DetectedBodiesPainter extends CustomPainter {
           ..strokeWidth = isLocked ? 2.6 : 1.9
           ..style = PaintingStyle.stroke,
       );
+
+      // Retículo de reconhecimento facial quando o rosto está identificado dentro do corpo
+      if (body.category == TrackTargetCategory.person &&
+          body.hasFace &&
+          body.faceRect != null) {
+        final fr = Rect.fromLTWH(
+          body.faceRect!.left * size.width,
+          body.faceRect!.top * size.height,
+          body.faceRect!.width * size.width,
+          body.faceRect!.height * size.height,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(fr, const Radius.circular(3)),
+          Paint()
+            ..color = color.withValues(alpha: 0.90)
+            ..strokeWidth = 1.4
+            ..style = PaintingStyle.stroke,
+        );
+      }
 
       // Cantoneiras reforçadas estilo visão computacional
       final corner = math.min(rect.width, rect.height) * 0.22;
@@ -396,13 +419,16 @@ class _DetectedBodiesPainter extends CustomPainter {
       }
 
       // Etiqueta superior
+      final isCar = body.category == TrackTargetCategory.car;
+      final prefix = isCar ? 'CARRO' : 'PESSOA';
+      final faceTag = (!isCar && body.hasFace) ? ' • ROSTO' : '';
       final labelText = isLocked
           ? (isBraking
               ? 'FREANDO • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m'
               : (isTracking
-                  ? 'SEGUINDO • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m'
-                  : 'ALVO #${body.id} • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m'))
-          : 'CORPO #${body.id} • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m';
+                  ? 'SEGUINDO $prefix$faceTag • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m'
+                  : 'ALVO $prefix #${body.id}$faceTag • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m'))
+          : '$prefix #${body.id} • ${body.estimatedDistanceMeters.toStringAsFixed(1)}m';
 
       final tp = TextPainter(
         text: TextSpan(
@@ -472,6 +498,56 @@ class _DetectedBodiesPainter extends CustomPainter {
       Offset(cx + rect.width * 0.11, rect.top + rect.height * 0.57),
       Offset(cx + rect.width * 0.14, rect.bottom - rect.height * 0.05),
       legPaint,
+    );
+  }
+
+  void _drawCarSilhouette(Canvas canvas, Rect rect, bool isLocked) {
+    final fill = Paint()
+      ..color = const Color(0xCC182538)
+      ..style = PaintingStyle.fill;
+    final edge = Paint()
+      ..color = Colors.white.withValues(alpha: isLocked ? 0.78 : 0.48)
+      ..strokeWidth = 1.2
+      ..style = PaintingStyle.stroke;
+
+    // Teto / para-brisa
+    final cabin = RRect.fromRectAndRadius(
+      Rect.fromLTWH(
+        rect.left + rect.width * 0.18,
+        rect.top + rect.height * 0.12,
+        rect.width * 0.64,
+        rect.height * 0.36,
+      ),
+      const Radius.circular(6),
+    );
+    canvas.drawRRect(cabin, fill);
+    canvas.drawRRect(cabin, edge);
+
+    // Carroceria principal
+    final body = RRect.fromRectAndRadius(
+      Rect.fromLTWH(
+        rect.left + rect.width * 0.05,
+        rect.top + rect.height * 0.36,
+        rect.width * 0.90,
+        rect.height * 0.44,
+      ),
+      const Radius.circular(6),
+    );
+    canvas.drawRRect(body, fill);
+    canvas.drawRRect(body, edge);
+
+    // Rodas
+    final wheelPaint = Paint()..color = const Color(0xEE0B0E14);
+    final wr = rect.height * 0.13;
+    canvas.drawCircle(
+      Offset(rect.left + rect.width * 0.22, rect.bottom - wr * 0.8),
+      wr,
+      wheelPaint,
+    );
+    canvas.drawCircle(
+      Offset(rect.right - rect.width * 0.22, rect.bottom - wr * 0.8),
+      wr,
+      wheelPaint,
     );
   }
 

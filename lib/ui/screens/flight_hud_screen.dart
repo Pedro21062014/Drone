@@ -1137,7 +1137,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         color: DjiTheme.djiGreen.withValues(alpha: 0.65)),
                   ),
                   child: Text(
-                    '${ctrl.detectedBodies.length} ${ctrl.detectedBodies.length == 1 ? 'corpo detectado' : 'corpos detectados'} • Segure sobre um corpo para travar em vermelho',
+                    '${ctrl.detectedBodies.length} ${ctrl.detectedBodies.length == 1 ? 'alvo detectado' : 'alvos detectados'} (pessoas/carros) • Segure para travar em vermelho',
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: DjiTheme.djiGreen,
@@ -1402,7 +1402,7 @@ class _VisualTrackActionBar extends StatelessWidget {
               isBraking
                   ? 'FREANDO!'
                   : (locked != null
-                      ? 'Alvo #${locked.id} (${locked.estimatedDistanceMeters.toStringAsFixed(1)}m)'
+                      ? '${locked.category == TrackTargetCategory.car ? 'Carro' : (locked.hasFace ? 'Rosto OK' : 'Alvo')} #${locked.id} (${locked.estimatedDistanceMeters.toStringAsFixed(1)}m)'
                       : 'Modo Ativo'),
               style: TextStyle(
                 color: isBraking ? DjiTheme.djiYellow : Colors.white,

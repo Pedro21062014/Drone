@@ -22,7 +22,16 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.common.model.LocalModel
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.face.FaceLandmark
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.custom.CustomObjectDetectorOptions
 import com.google.mlkit.vision.pose.Pose
 import com.google.mlkit.vision.pose.PoseDetection
 import com.google.mlkit.vision.pose.PoseDetector
@@ -35,8 +44,11 @@ import java.net.Inet4Address
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 class MainActivity : FlutterActivity() {
     private val wifiChannelName = "com.skyfly.l900/wifi"
@@ -52,6 +64,29 @@ class MainActivity : FlutterActivity() {
     private val videoExecutor = Executors.newSingleThreadExecutor()
     private val visionExecutor = Executors.newSingleThreadExecutor()
     private val annexBDecoder = AndroidAnnexBDecoder()
+
+    private val customObjectDetector: ObjectDetector by lazy {
+        val localModel = LocalModel.Builder()
+            .setAssetFilePath("efficientdet_lite0.tflite")
+            .build()
+        val opts = CustomObjectDetectorOptions.Builder(localModel)
+            .setDetectorMode(CustomObjectDetectorOptions.STREAM_MODE)
+            .enableMultipleObjects()
+            .enableClassification()
+            .setClassificationConfidenceThreshold(0.32f)
+            .setMaxPerObjectLabelCount(1)
+            .build()
+        ObjectDetection.getClient(opts)
+    }
+
+    private val faceDetector: FaceDetector by lazy {
+        val opts = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setMinFaceSize(0.05f)
+            .build()
+        FaceDetection.getClient(opts)
+    }
 
     private val primaryPoseDetector: PoseDetector by lazy {
         val opts = PoseDetectorOptions.Builder()
@@ -78,6 +113,8 @@ class MainActivity : FlutterActivity() {
         videoExecutor.shutdown()
         visionExecutor.execute {
             try {
+                customObjectDetector.close()
+                faceDetector.close()
                 primaryPoseDetector.close()
                 secondaryPoseDetector.close()
             } catch (_: Throwable) {
@@ -138,12 +175,12 @@ class MainActivity : FlutterActivity() {
                     "detectBodies" -> {
                         val bytes = call.argument<ByteArray>("data")
                         if (bytes == null || bytes.isEmpty()) {
-                            result.success(emptyList<Map<String, Double>>())
+                            result.success(emptyList<Map<String, Any>>())
                             return@setMethodCallHandler
                         }
                         visionExecutor.execute {
                             val boxes = try {
-                                detectHumanBodies(bytes)
+                                detectBodiesAndVehicles(bytes)
                             } catch (_: Throwable) {
                                 emptyList()
                             }
@@ -155,7 +192,24 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun detectHumanBodies(jpegBytes: ByteArray): List<Map<String, Double>> {
+    private data class RawTarget(
+        val category: String,
+        val x: Double,
+        val y: Double,
+        val w: Double,
+        val h: Double,
+        val confidence: Double,
+    )
+
+    private data class FaceSigCandidate(
+        val nx: Double,
+        val ny: Double,
+        val nw: Double,
+        val nh: Double,
+        val geom: List<Double>,
+    )
+
+    private fun detectBodiesAndVehicles(jpegBytes: ByteArray): List<Map<String, Any>> {
         val rawBmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return emptyList()
         val maxDim = max(rawBmp.width, rawBmp.height)
         val bmp = if (maxDim > 640) {
@@ -174,40 +228,155 @@ class MainActivity : FlutterActivity() {
             val h = bmp.height.toDouble()
             if (w <= 0 || h <= 0) return emptyList()
 
-            val results = mutableListOf<Map<String, Double>>()
-            val pose1 = Tasks.await(primaryPoseDetector.process(InputImage.fromBitmap(bmp, 0)))
-            val box1 = extractPoseBox(pose1, w, h)
-            if (box1 != null) {
-                results.add(box1)
+            val inputImg = InputImage.fromBitmap(bmp, 0)
+            val objTask = customObjectDetector.process(inputImg)
+            val faceTask = faceDetector.process(inputImg)
+            Tasks.await(Tasks.whenAllComplete(objTask, faceTask))
 
-                // Segundo passe mascarando a 1ª pessoa para identificar múltiplas pessoas em cena
-                val masked = bmp.copy(Bitmap.Config.ARGB_8888, true)
-                if (masked != null) {
-                    val canvas = Canvas(masked)
-                    val paint = Paint().apply { color = Color.BLACK }
-                    val leftPx = ((box1["x"] ?: 0.0) * w).toFloat()
-                    val topPx = ((box1["y"] ?: 0.0) * h).toFloat()
-                    val rightPx = (((box1["x"] ?: 0.0) + (box1["w"] ?: 0.0)) * w).toFloat()
-                    val bottomPx = (((box1["y"] ?: 0.0) + (box1["h"] ?: 0.0)) * h).toFloat()
-                    canvas.drawRect(leftPx, topPx, rightPx, bottomPx, paint)
-                    try {
-                        val pose2 = Tasks.await(secondaryPoseDetector.process(InputImage.fromBitmap(masked, 0)))
-                        val box2 = extractPoseBox(pose2, w, h)
-                        if (box2 != null) {
-                            results.add(box2)
-                        }
-                    } finally {
-                        masked.recycle()
-                    }
+            val rawTargets = mutableListOf<RawTarget>()
+
+            // 1. Pessoas e Veículos via EfficientDet-Lite0 COCO
+            if (objTask.isSuccessful) {
+                val detected = objTask.result ?: emptyList()
+                for (obj in detected) {
+                    val label = obj.labels.maxByOrNull { it.confidence } ?: continue
+                    val text = label.text.lowercase()
+                    val cat = when {
+                        text == "person" -> "person"
+                        text == "car" || text == "truck" || text == "bus" || text == "motorcycle" -> "car"
+                        else -> null
+                    } ?: continue
+                    val bb = obj.boundingBox
+                    val nx = (bb.left / w).coerceIn(0.0, 0.96)
+                    val ny = (bb.top / h).coerceIn(0.0, 0.96)
+                    val nw = (bb.width() / w).coerceIn(0.04, 1.0 - nx)
+                    val nh = (bb.height() / h).coerceIn(0.06, 1.0 - ny)
+                    rawTargets.add(
+                        RawTarget(
+                            category = cat,
+                            x = nx,
+                            y = ny,
+                            w = nw,
+                            h = nh,
+                            confidence = label.confidence.toDouble(),
+                        )
+                    )
                 }
             }
-            return results
+
+            // 2. Fallback PoseDetector caso nenhuma pessoa tenha sido achada pelo SSD
+            if (rawTargets.none { it.category == "person" }) {
+                try {
+                    val pose1 = Tasks.await(primaryPoseDetector.process(inputImg))
+                    val box1 = extractPoseTarget(pose1, w, h)
+                    if (box1 != null) {
+                        rawTargets.add(box1)
+                        val masked = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                        if (masked != null) {
+                            val canvas = Canvas(masked)
+                            val paint = Paint().apply { color = Color.BLACK }
+                            canvas.drawRect(
+                                (box1.x * w).toFloat(),
+                                (box1.y * h).toFloat(),
+                                ((box1.x + box1.w) * w).toFloat(),
+                                ((box1.y + box1.h) * h).toFloat(),
+                                paint
+                            )
+                            try {
+                                val pose2 = Tasks.await(
+                                    secondaryPoseDetector.process(InputImage.fromBitmap(masked, 0))
+                                )
+                                val box2 = extractPoseTarget(pose2, w, h)
+                                if (box2 != null) rawTargets.add(box2)
+                            } finally {
+                                masked.recycle()
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            // 3. Rostos detectados para assinatura facial de pessoas
+            val faceCands = mutableListOf<FaceSigCandidate>()
+            if (faceTask.isSuccessful) {
+                val faces = faceTask.result ?: emptyList()
+                for (f in faces) {
+                    val fb = f.boundingBox
+                    val fw = max(1.0, fb.width().toDouble())
+                    val fh = max(1.0, fb.height().toDouble())
+                    val nx = (fb.left / w).coerceIn(0.0, 0.98)
+                    val ny = (fb.top / h).coerceIn(0.0, 0.98)
+                    val nw = (fw / w).coerceIn(0.01, 1.0 - nx)
+                    val nh = (fh / h).coerceIn(0.01, 1.0 - ny)
+                    val aspect = (fw / fh).coerceIn(0.4, 2.0)
+
+                    var eyeSpan = 0.42
+                    var eyeMouth = 0.32
+                    val le = f.getLandmark(FaceLandmark.LEFT_EYE)?.position
+                    val re = f.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+                    val mb = f.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position
+                    if (le != null && re != null) {
+                        eyeSpan = hypot((re.x - le.x).toDouble(), (re.y - le.y).toDouble()) / fw
+                        if (mb != null) {
+                            val eyeMidY = (le.y + re.y) * 0.5
+                            eyeMouth = abs(mb.y - eyeMidY) / fh
+                        }
+                    }
+                    faceCands.add(
+                        FaceSigCandidate(
+                            nx = nx,
+                            ny = ny,
+                            nw = nw,
+                            nh = nh,
+                            geom = listOf(eyeSpan, eyeMouth, aspect),
+                        )
+                    )
+                }
+            }
+
+            // 4. Monta resposta com assinatura facial + cores
+            val out = mutableListOf<Map<String, Any>>()
+            for (t in rawTargets) {
+                var matchedFace: FaceSigCandidate? = null
+                if (t.category == "person") {
+                    for (fc in faceCands) {
+                        val fcx = fc.nx + fc.nw * 0.5
+                        val fcy = fc.ny + fc.nh * 0.5
+                        if (fcx >= t.x && fcx <= t.x + t.w &&
+                            fcy >= t.y && fcy <= t.y + t.h * 0.62
+                        ) {
+                            matchedFace = fc
+                            break
+                        }
+                    }
+                }
+                val sig = buildSignature(bmp, t, matchedFace)
+                val map = mutableMapOf<String, Any>(
+                    "x" to t.x,
+                    "y" to t.y,
+                    "w" to t.w,
+                    "h" to t.h,
+                    "confidence" to t.confidence,
+                    "category" to t.category,
+                    "faceSig" to sig,
+                    "hasFace" to (matchedFace != null),
+                )
+                if (matchedFace != null) {
+                    map["fx"] = matchedFace.nx
+                    map["fy"] = matchedFace.ny
+                    map["fw"] = matchedFace.nw
+                    map["fh"] = matchedFace.nh
+                }
+                out.add(map)
+            }
+            return out
         } finally {
             bmp.recycle()
         }
     }
 
-    private fun extractPoseBox(pose: Pose, imgW: Double, imgH: Double): Map<String, Double>? {
+    private fun extractPoseTarget(pose: Pose, imgW: Double, imgH: Double): RawTarget? {
         val visible = pose.allPoseLandmarks.filter { it.inFrameLikelihood >= 0.45f }
         if (visible.size < 4) return null
 
@@ -229,7 +398,6 @@ class MainActivity : FlutterActivity() {
 
         val rawW = (maxX - minX).coerceAtLeast(imgW * 0.06)
         val rawH = (maxY - minY).coerceAtLeast(imgH * 0.10)
-        // Margem anatômica para cabeça e ombros
         val padX = rawW * 0.22
         val padTop = rawH * 0.16
         val padBot = rawH * 0.10
@@ -241,13 +409,94 @@ class MainActivity : FlutterActivity() {
         val nw = (nRight - nx).coerceIn(0.04, 1.0)
         val nh = (nBottom - ny).coerceIn(0.06, 1.0)
 
-        return mapOf(
-            "x" to nx,
-            "y" to ny,
-            "w" to nw,
-            "h" to nh,
-            "confidence" to (confSum / visible.size).coerceIn(0.0, 1.0),
+        return RawTarget(
+            category = "person",
+            x = nx,
+            y = ny,
+            w = nw,
+            h = nh,
+            confidence = (confSum / visible.size).coerceIn(0.0, 1.0),
         )
+    }
+
+    private fun sampleAvgRgb(
+        bmp: Bitmap,
+        nx: Double,
+        ny: Double,
+        nw: Double,
+        nh: Double,
+    ): DoubleArray {
+        val bw = bmp.width
+        val bh = bmp.height
+        val x0 = (nx * bw).toInt().coerceIn(0, bw - 1)
+        val y0 = (ny * bh).toInt().coerceIn(0, bh - 1)
+        val x1 = ((nx + nw) * bw).toInt().coerceIn(x0 + 1, bw)
+        val y1 = ((ny + nh) * bh).toInt().coerceIn(y0 + 1, bh)
+        val stepX = max(1, (x1 - x0) / 5)
+        val stepY = max(1, (y1 - y0) / 5)
+        var r = 0.0
+        var g = 0.0
+        var b = 0.0
+        var cnt = 0.0
+        var py = y0
+        while (py < y1) {
+            var px = x0
+            while (px < x1) {
+                val p = bmp.getPixel(px, py)
+                r += ((p shr 16) and 0xFF) / 255.0
+                g += ((p shr 8) and 0xFF) / 255.0
+                b += (p and 0xFF) / 255.0
+                cnt += 1.0
+                px += stepX
+            }
+            py += stepY
+        }
+        if (cnt <= 0.0) return doubleArrayOf(0.5, 0.5, 0.5)
+        return doubleArrayOf(r / cnt, g / cnt, b / cnt)
+    }
+
+    private fun buildSignature(
+        bmp: Bitmap,
+        t: RawTarget,
+        face: FaceSigCandidate?,
+    ): List<Double> {
+        val vec = DoubleArray(12)
+        if (face != null) {
+            vec[0] = face.geom[0]
+            vec[1] = face.geom[1]
+            vec[2] = face.geom[2]
+            val rgb = sampleAvgRgb(
+                bmp,
+                face.nx + face.nw * 0.2,
+                face.ny + face.nh * 0.2,
+                face.nw * 0.6,
+                face.nh * 0.6,
+            )
+            vec[3] = rgb[0]
+            vec[4] = rgb[1]
+            vec[5] = rgb[2]
+        } else {
+            val rgb = sampleAvgRgb(bmp, t.x + t.w * 0.25, t.y + t.h * 0.04, t.w * 0.5, t.h * 0.20)
+            vec[3] = rgb[0]
+            vec[4] = rgb[1]
+            vec[5] = rgb[2]
+        }
+        val uRgb = sampleAvgRgb(bmp, t.x + t.w * 0.20, t.y + t.h * 0.24, t.w * 0.60, t.h * 0.28)
+        vec[6] = uRgb[0]
+        vec[7] = uRgb[1]
+        vec[8] = uRgb[2]
+        val lRgb = sampleAvgRgb(bmp, t.x + t.w * 0.20, t.y + t.h * 0.54, t.w * 0.60, t.h * 0.28)
+        vec[9] = lRgb[0]
+        vec[10] = lRgb[1]
+        vec[11] = lRgb[2]
+
+        var sumSq = 0.0
+        for (v in vec) sumSq += v * v
+        val norm = sqrt(sumSq)
+        if (norm > 1e-6) {
+            for (i in vec.indices) vec[i] /= norm
+        }
+        return vec.toList()
     }
 
     private fun registerWifiTracker() {

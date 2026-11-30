@@ -1092,7 +1092,7 @@ void main() {
     expect(gBrake.isBraking, isTrue);
     expect(gBrake.command.pitch, lessThan(0.0));
 
-    // 4. Órbita visual gera movimento tangencial (roll != 0) mantendo distância da órbita
+    // 4. Órbita visual gera movimento tangencial (roll != 0) mantendo altitude travada
     final gOrbit = tracker.computeGuidance(
       mode: VisualTrackMode.orbit,
       targetDistanceMeters: 7.0,
@@ -1101,6 +1101,126 @@ void main() {
       now: t0.add(const Duration(milliseconds: 720)),
     );
     expect(gOrbit.command.roll, greaterThan(0.15));
+    expect(gFollow.command.throttle, 0.0);
+    expect(gOrbit.command.throttle, 0.0);
+  });
+
+  test('VisualBodyTracker detecta carros, trava via assinatura facial e mantém altitude', () {
+    final tracker = VisualBodyTracker();
+    final t0 = DateTime(2026, 11, 30, 14, 0, 0);
+    const sigUser = [0.44, 0.31, 0.82, 0.80, 0.62, 0.50, 0.15, 0.65, 0.90, 0.18, 0.22, 0.35];
+    const sigOther = [0.22, 0.18, 0.55, 0.25, 0.20, 0.18, 0.92, 0.10, 0.12, 0.08, 0.10, 0.12];
+
+    final list1 = tracker.updateDetections([
+      const RawBodyBox(
+        x: 0.42,
+        y: 0.28,
+        w: 0.12,
+        h: 0.32,
+        category: TrackTargetCategory.person,
+        faceSignature: sigUser,
+        hasFace: true,
+        faceRect: Rect.fromLTWH(0.45, 0.30, 0.06, 0.06),
+      ),
+      const RawBodyBox(
+        x: 0.72,
+        y: 0.45,
+        w: 0.20,
+        h: 0.18,
+        category: TrackTargetCategory.car,
+        hasFace: false,
+      ),
+    ], t0);
+    expect(list1.length, 2);
+    expect(list1.any((b) => b.category == TrackTargetCategory.car), isTrue);
+
+    final personId = list1.firstWhere((b) => b.category == TrackTargetCategory.person).id;
+    tracker.lockTargetById(personId);
+    expect(tracker.lockedTarget?.hasFace, isTrue);
+
+    // Outra pessoa com assinatura facial diferente passa perto; usuário reaparece deslocado
+    final list2 = tracker.updateDetections([
+      const RawBodyBox(
+        x: 0.44,
+        y: 0.28,
+        w: 0.12,
+        h: 0.32,
+        category: TrackTargetCategory.person,
+        faceSignature: sigOther,
+        hasFace: true,
+      ),
+      const RawBodyBox(
+        x: 0.58,
+        y: 0.29,
+        w: 0.12,
+        h: 0.32,
+        category: TrackTargetCategory.person,
+        faceSignature: sigUser,
+        hasFace: true,
+      ),
+    ], t0.add(const Duration(milliseconds: 220)));
+
+    expect(tracker.lockedTargetId, personId);
+    final trackedUser = list2.firstWhere((b) => b.id == personId);
+    expect(trackedUser.centerX, greaterThan(0.50));
+
+    // Mesmo selecionado e seguindo um carro, throttle permanece 0.0 (altura mantida)
+    final carId = list1.firstWhere((b) => b.category == TrackTargetCategory.car).id;
+    tracker.updateDetections([
+      const RawBodyBox(
+        x: 0.72,
+        y: 0.45,
+        w: 0.20,
+        h: 0.18,
+        category: TrackTargetCategory.car,
+      ),
+    ], t0.add(const Duration(milliseconds: 300)));
+    tracker.lockTargetById(carId);
+    final carGuide = tracker.computeGuidance(
+      mode: VisualTrackMode.followStraight,
+      targetDistanceMeters: 5.0,
+      now: t0.add(const Duration(milliseconds: 400)),
+    );
+    expect(carGuide.targetVisible, isTrue);
+    expect(carGuide.command.throttle, 0.0);
+  });
+
+  test('SmartBatteryRTHManager calcula retorno pela distância D e aciona Auto-RTH automático', () {
+    final mgr = SmartBatteryRTHManager();
+    const settings = FlightSettings(
+      autoRthAltitudeMeters: 45.0,
+      rthReturnSpeedMs: 5.0,
+      rthSafetyMarginPercent: 10.0,
+      criticalBatteryPercent: 10.0,
+    );
+    // 400m de distância, 40m de altitude -> precisa de reserva proporcional à distância D
+    final snapMid = mgr.evaluate(
+      telemetry: const DroneTelemetry(
+        batteryPercent: 80.0,
+        batteryVoltage: 7.95,
+        distanceToHomeMeters: 400.0,
+        altitudeMeters: 40.0,
+        isMotorsArmed: true,
+        flightState: DroneFlightState.inFlight,
+      ),
+      settings: settings,
+    );
+    expect(snapMid.requiredRthBatteryPercent, greaterThan(22.0));
+    expect(snapMid.alertLevel, SmartBatteryAlertLevel.normal);
+
+    // Quando bateria cai para <= requiredRthBatteryPercent -> criticalAutoRth
+    final snapLow = mgr.evaluate(
+      telemetry: const DroneTelemetry(
+        batteryPercent: 22.0,
+        batteryVoltage: 7.25,
+        distanceToHomeMeters: 450.0,
+        altitudeMeters: 40.0,
+        isMotorsArmed: true,
+        flightState: DroneFlightState.inFlight,
+      ),
+      settings: settings,
+    );
+    expect(snapLow.alertLevel, SmartBatteryAlertLevel.criticalAutoRth);
   });
 
   testWidgets('FlightHudScreen exibe barra de Follow/Órbita com Iniciar e Parar', (tester) async {
