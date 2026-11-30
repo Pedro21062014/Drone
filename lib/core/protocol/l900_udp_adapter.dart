@@ -198,6 +198,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   bool _prevGpsLocationOk = false;
   bool? _gpsModeCandidate;
   int _gpsModeStreak = 0;
+  bool _manualIndoorOverride = false;
   DateTime? _connectedAt;
   int _prevLowVoltageLevel = 0;
   bool _prevArmed = false;
@@ -303,6 +304,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _prevGpsLocationOk = false;
       _gpsModeCandidate = null;
       _gpsModeStreak = 0;
+      _manualIndoorOverride = false;
       _connectedAt = DateTime.now();
       _prevLowVoltageLevel = 0;
       _prevArmed = false;
@@ -845,6 +847,15 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _eventController.add(evt);
   }
 
+  /// Permite alimentar pacotes brutos de telemetria em testes automatizados.
+  DroneTelemetry ingestRawTelemetryForTest(Uint8List data) {
+    final parsed = L900TelemetryParser.parseUdp(data);
+    if (parsed.hasUpdate) {
+      _applyParsedTelemetry(parsed);
+    }
+    return _telemetry;
+  }
+
   void _applyParsedTelemetry(ParsedDroneTelemetry p) {
     _telemetryRxCount++;
     _lastTelemetryRxAt = DateTime.now();
@@ -880,7 +891,23 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     final nextBatt = p.batteryPercent ?? _telemetry.batteryPercent;
     final nextVolt = p.batteryVoltage ?? _telemetry.batteryVoltage;
     final nextSats = p.satellites ?? _telemetry.satellites;
-    // Filtro anti-oscilação (3 pacotes consecutivos concordantes) para GPS vs Indoor
+    final nextGpsLocOk = p.gpsLocationOk ?? _telemetry.gpsLocationOk;
+
+    // Atualiza coordenadas e Home real antes de avaliar modo GPS vs Indoor
+    final nextLat = p.latitude ?? _telemetry.latitude;
+    final nextLng = p.longitude ?? _telemetry.longitude;
+    double nextHomeLat = _telemetry.homeLatitude;
+    double nextHomeLng = _telemetry.homeLongitude;
+    if (p.latitude != null && p.longitude != null && !_hasRealHomeCoords) {
+      _hasRealHomeCoords = true;
+      nextHomeLat = p.latitude!;
+      nextHomeLng = p.longitude!;
+    }
+
+    final hasRealGpsFix = (nextGpsLocOk && nextSats >= 5) ||
+        (_hasRealHomeCoords && nextSats >= 7);
+
+    // Filtro anti-oscilação + proteção contra falso "Indoor" durante voo GPS real
     bool nextGpsMode = _telemetry.gpsModeEnabled;
     bool stableGpsModeChanged = false;
     if (p.gpsModeEnabled != null) {
@@ -890,22 +917,53 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         _gpsModeCandidate = p.gpsModeEnabled;
         _gpsModeStreak = 1;
       }
-      if (_gpsModeStreak >= 3) {
-        if (nextGpsMode != p.gpsModeEnabled!) {
-          nextGpsMode = p.gpsModeEnabled!;
-          stableGpsModeChanged = true;
+      if (p.gpsModeEnabled == true) {
+        if (_gpsModeStreak >= 2 || hasRealGpsFix) {
+          _manualIndoorOverride = false;
+          if (!nextGpsMode) {
+            nextGpsMode = true;
+            stableGpsModeChanged = true;
+          }
+        }
+      } else {
+        // Só muda para Indoor se não houver fix GPS ativo ou se o piloto forçou Indoor
+        if (_gpsModeStreak >= 3 && (_manualIndoorOverride || !hasRealGpsFix)) {
+          if (nextGpsMode) {
+            nextGpsMode = false;
+            stableGpsModeChanged = true;
+          }
         }
       }
     }
-    final nextGpsLocOk = p.gpsLocationOk ?? _telemetry.gpsLocationOk;
+
+    // Se o drone está em campo aberto com fix/coordenadas GPS reais e o piloto não forçou Indoor,
+    // nunca deixa o modo travado no padrão inicial `false` (Indoor).
+    if (!nextGpsMode &&
+        !_manualIndoorOverride &&
+        hasRealGpsFix &&
+        p.gpsModeEnabled != false) {
+      nextGpsMode = true;
+      stableGpsModeChanged = true;
+    }
+
     final nextLowVtg = p.lowVoltageLevel ?? _telemetry.lowVoltageLevel;
     final nextFlagBit0 = p.planeFlagBit0 ?? _telemetry.planeFlagBit0;
     final nextFlagBit1 = p.planeFlagBit1 ?? _telemetry.planeFlagBit1;
-    final nextModeLabel = p.flightModeLabel != null
-        ? (stableGpsModeChanged || p.flightModeLabel != 'Indoor' && p.flightModeLabel != 'GPS'
-            ? p.flightModeLabel!
-            : (nextGpsMode ? 'GPS' : 'Indoor'))
-        : _telemetry.flightModeLabel;
+    final rawLabel = p.flightModeLabel;
+    final String nextModeLabel;
+    if (rawLabel != null &&
+        rawLabel.isNotEmpty &&
+        rawLabel != 'Indoor' &&
+        rawLabel != 'GPS') {
+      nextModeLabel = rawLabel;
+    } else if (_telemetry.flightModeLabel.isNotEmpty &&
+        _telemetry.flightModeLabel != 'Indoor' &&
+        _telemetry.flightModeLabel != 'GPS' &&
+        rawLabel == null) {
+      nextModeLabel = _telemetry.flightModeLabel;
+    } else {
+      nextModeLabel = nextGpsMode ? 'GPS' : 'Indoor';
+    }
     final nextArmed = p.isMotorsArmed ??
         (nextAlt >= 0.4 ? true : _telemetry.isMotorsArmed);
 
@@ -973,21 +1031,10 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _prevGpsFailed = nextGpsFailed;
     _prevMagCalNeeded = nextMagCalNeeded;
 
-    // Atualiza coordenadas e Home real assim que houver leitura GPS do drone
-    final nextLat = p.latitude ?? _telemetry.latitude;
-    final nextLng = p.longitude ?? _telemetry.longitude;
-    double nextHomeLat = _telemetry.homeLatitude;
-    double nextHomeLng = _telemetry.homeLongitude;
-    if (p.latitude != null && p.longitude != null && !_hasRealHomeCoords) {
-      _hasRealHomeCoords = true;
-      nextHomeLat = p.latitude!;
-      nextHomeLng = p.longitude!;
-    }
-
     // Detecta transições reais de GPS ON/OFF, GPS Lock, Bateria Baixa e Estado de Voo
     final inStartupWindow = _connectedAt != null &&
         DateTime.now().difference(_connectedAt!).inMilliseconds < 1500;
-    if (p.planeFlagBit1 != null || p.gpsModeEnabled != null || p.lowVoltageLevel != null) {
+    if (p.planeFlagBit1 != null || p.gpsModeEnabled != null || p.lowVoltageLevel != null || stableGpsModeChanged) {
       if (_hasAppliedFhTelemetry) {
         if (stableGpsModeChanged &&
             nextGpsMode != _prevGpsModeEnabled &&
@@ -2601,6 +2648,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> setGpsMode(bool enabled) async {
+    _manualIndoorOverride = !enabled;
     _gpsModeCandidate = enabled;
     _gpsModeStreak = 3;
     _prevGpsModeEnabled = enabled;
@@ -2707,12 +2755,14 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         math.cos(_telemetry.latitude * math.pi / 180.0);
     final dist = math.sqrt(dLat * dLat + dLng * dLng);
 
-    if (dist > minDistanceMeters) {
+    if (dist > minDistanceMeters + 0.35) {
       final bearing = math.atan2(dLng, dLat) * 180.0 / math.pi;
       final yawError = ((bearing - _telemetry.yawDeg + 540) % 360) - 180;
       _lastInput = ControlInput(
-        pitch: ((dist - minDistanceMeters) / 15.0).clamp(0.1, 0.6),
-        yaw: (yawError / 45.0).clamp(-0.6, 0.6),
+        pitch: (0.22 + (dist - minDistanceMeters) / 14.0).clamp(0.22, 0.65),
+        yaw: yawError.abs() > 8.0
+            ? (yawError / 45.0).clamp(-0.6, 0.6)
+            : 0.0,
         throttle: ((targetAltitudeMeters - _telemetry.altitudeMeters) / 10.0)
             .clamp(-0.4, 0.4),
       );

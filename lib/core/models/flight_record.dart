@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'drone_telemetry.dart';
 
 class FlightSample {
@@ -21,6 +22,7 @@ class FlightSample {
   final bool isMotorsArmed;
   final bool isRthActive;
   final int wifiSignalPercent;
+  final double windSpeedMs;
   final int sensorFaultMask;
 
   const FlightSample({
@@ -44,6 +46,7 @@ class FlightSample {
     required this.isMotorsArmed,
     required this.isRthActive,
     required this.wifiSignalPercent,
+    this.windSpeedMs = 0.0,
     this.sensorFaultMask = 0,
   });
 
@@ -53,6 +56,20 @@ class FlightSample {
   bool get gpsFailed => (sensorFaultMask & 0x08) != 0;
   bool get magCalNeeded => (sensorFaultMask & 0x10) != 0;
 
+  /// Estima a velocidade do vento em voo pela inclinação real do IMU
+  /// necessária para compensar o arrasto além do movimento horizontal medido.
+  static double estimateWindSpeedMs(DroneTelemetry t) {
+    final airborne = t.isMotorsArmed ||
+        t.altitudeMeters >= 0.35 ||
+        t.downwardSensorMeters >= 0.35;
+    if (!airborne) return 0.0;
+    final tiltDeg =
+        math.sqrt(t.rollDeg * t.rollDeg + t.pitchDeg * t.pitchDeg);
+    final expectedTiltDeg = t.horizontalSpeedMs * 1.85;
+    final excessDeg = math.max(0.0, tiltDeg - expectedTiltDeg - 1.5);
+    return double.parse((excessDeg * 0.48).clamp(0.0, 20.0).toStringAsFixed(1));
+  }
+
   factory FlightSample.fromTelemetry(DroneTelemetry t, int elapsedMs) {
     int mask = 0;
     if (t.imuFailed) mask |= 0x01;
@@ -61,11 +78,27 @@ class FlightSample {
     if (t.gpsFailed) mask |= 0x08;
     if (t.magCalibrationNeeded) mask |= 0x10;
 
+    final effectiveAlt =
+        (t.altitudeMeters.abs() < 0.05 && t.downwardSensorMeters > 0.05)
+            ? t.downwardSensorMeters
+            : t.altitudeMeters;
+
+    final hasRealCoords = (t.latitude.abs() > 0.0001 || t.longitude.abs() > 0.0001) &&
+        (t.latitude - (-23.550520)).abs() > 0.00001;
+    final effectiveGpsMode = t.gpsModeEnabled ||
+        (t.gpsLocationOk && t.satellites >= 5) ||
+        (hasRealCoords && t.satellites >= 7 && t.flightModeLabel != 'Indoor');
+
+    final normalizedLabel = (t.flightModeLabel.isNotEmpty &&
+            !(t.flightModeLabel == 'Indoor' && effectiveGpsMode))
+        ? t.flightModeLabel
+        : (effectiveGpsMode ? 'GPS' : 'Indoor');
+
     return FlightSample(
       elapsedMs: elapsedMs,
       latitude: t.latitude,
       longitude: t.longitude,
-      altitudeMeters: double.parse(t.altitudeMeters.toStringAsFixed(2)),
+      altitudeMeters: double.parse(effectiveAlt.toStringAsFixed(2)),
       distanceToHomeMeters:
           double.parse(t.distanceToHomeMeters.toStringAsFixed(2)),
       horizontalSpeedMs: double.parse(t.horizontalSpeedMs.toStringAsFixed(2)),
@@ -80,11 +113,12 @@ class FlightSample {
           : null,
       satellites: t.satellites,
       gpsLocationOk: t.gpsLocationOk,
-      gpsModeEnabled: t.gpsModeEnabled,
-      flightModeLabel: t.flightModeLabel,
+      gpsModeEnabled: effectiveGpsMode,
+      flightModeLabel: normalizedLabel,
       isMotorsArmed: t.isMotorsArmed,
       isRthActive: t.flightState == DroneFlightState.rthActive,
       wifiSignalPercent: t.wifiSignalPercent,
+      windSpeedMs: estimateWindSpeedMs(t),
       sensorFaultMask: mask,
     );
   }
@@ -110,6 +144,7 @@ class FlightSample {
         'ar': isMotorsArmed ? 1 : 0,
         'rt': isRthActive ? 1 : 0,
         'wf': wifiSignalPercent,
+        'wi': windSpeedMs,
         if (sensorFaultMask != 0) 'sf': sensorFaultMask,
       };
 
@@ -134,6 +169,7 @@ class FlightSample {
         isMotorsArmed: (json['ar'] as int? ?? 0) == 1,
         isRthActive: (json['rt'] as int? ?? 0) == 1,
         wifiSignalPercent: json['wf'] as int? ?? 0,
+        windSpeedMs: (json['wi'] as num?)?.toDouble() ?? 0.0,
         sensorFaultMask: json['sf'] as int? ?? 0,
       );
 }
@@ -156,6 +192,12 @@ class FlightRecordSummary {
   final double homeLongitude;
   final double lastLatitude;
   final double lastLongitude;
+  final int maxSatellites;
+  final int minSatellites;
+  final double maxWindMs;
+  final double avgWindMs;
+  final int gpsActiveSamples;
+  final String flightEnvironmentMode;
   final String? filePath;
 
   const FlightRecordSummary({
@@ -176,8 +218,22 @@ class FlightRecordSummary {
     required this.homeLongitude,
     required this.lastLatitude,
     required this.lastLongitude,
+    this.maxSatellites = 0,
+    this.minSatellites = 0,
+    this.maxWindMs = 0.0,
+    this.avgWindMs = 0.0,
+    this.gpsActiveSamples = 0,
+    this.flightEnvironmentMode = '',
     this.filePath,
   });
+
+  bool get isGpsFlight {
+    if (flightEnvironmentMode == 'GPS') return true;
+    if (flightEnvironmentMode == 'Indoor') return false;
+    return gpsActiveSamples > 0 || maxSatellites >= 6;
+  }
+
+  String get resolvedEnvironmentLabel => isGpsFlight ? 'GPS' : 'Indoor';
 
   String get endReasonLabel {
     switch (endReason) {
@@ -190,6 +246,44 @@ class FlightRecordSummary {
       default:
         return endReason;
     }
+  }
+
+  FlightRecordSummary copyWith({
+    String? filePath,
+    int? maxSatellites,
+    int? minSatellites,
+    double? maxWindMs,
+    double? avgWindMs,
+    int? gpsActiveSamples,
+    String? flightEnvironmentMode,
+  }) {
+    return FlightRecordSummary(
+      id: id,
+      title: title,
+      startedAt: startedAt,
+      endedAt: endedAt,
+      durationSeconds: durationSeconds,
+      modeName: modeName,
+      protocolName: protocolName,
+      endReason: endReason,
+      maxAltitudeMeters: maxAltitudeMeters,
+      maxDistanceMeters: maxDistanceMeters,
+      maxSpeedMs: maxSpeedMs,
+      minBatteryPercent: minBatteryPercent,
+      sampleCount: sampleCount,
+      homeLatitude: homeLatitude,
+      homeLongitude: homeLongitude,
+      lastLatitude: lastLatitude,
+      lastLongitude: lastLongitude,
+      maxSatellites: maxSatellites ?? this.maxSatellites,
+      minSatellites: minSatellites ?? this.minSatellites,
+      maxWindMs: maxWindMs ?? this.maxWindMs,
+      avgWindMs: avgWindMs ?? this.avgWindMs,
+      gpsActiveSamples: gpsActiveSamples ?? this.gpsActiveSamples,
+      flightEnvironmentMode:
+          flightEnvironmentMode ?? this.flightEnvironmentMode,
+      filePath: filePath ?? this.filePath,
+    );
   }
 
   Map<String, dynamic> toJson() => {
@@ -210,6 +304,12 @@ class FlightRecordSummary {
         'homeLongitude': homeLongitude,
         'lastLatitude': lastLatitude,
         'lastLongitude': lastLongitude,
+        'maxSatellites': maxSatellites,
+        'minSatellites': minSatellites,
+        'maxWindMs': maxWindMs,
+        'avgWindMs': avgWindMs,
+        'gpsActiveSamples': gpsActiveSamples,
+        'flightEnvironmentMode': flightEnvironmentMode,
         if (filePath != null) 'filePath': filePath,
       };
 
@@ -235,6 +335,13 @@ class FlightRecordSummary {
         homeLongitude: (json['homeLongitude'] as num?)?.toDouble() ?? 0.0,
         lastLatitude: (json['lastLatitude'] as num?)?.toDouble() ?? 0.0,
         lastLongitude: (json['lastLongitude'] as num?)?.toDouble() ?? 0.0,
+        maxSatellites: json['maxSatellites'] as int? ?? 0,
+        minSatellites: json['minSatellites'] as int? ?? 0,
+        maxWindMs: (json['maxWindMs'] as num?)?.toDouble() ?? 0.0,
+        avgWindMs: (json['avgWindMs'] as num?)?.toDouble() ?? 0.0,
+        gpsActiveSamples: json['gpsActiveSamples'] as int? ?? 0,
+        flightEnvironmentMode:
+            json['flightEnvironmentMode'] as String? ?? '',
         filePath: json['filePath'] as String?,
       );
 }
@@ -248,8 +355,70 @@ class FlightRecord {
     required this.samples,
   });
 
+  /// Recalcula métricas resumidas a partir das amostras caso o resumo tenha
+  /// sido salvo antes ou esteja incompleto.
+  FlightRecordSummary enrichedSummary() {
+    if (samples.isEmpty) return summary;
+    double maxAlt = summary.maxAltitudeMeters;
+    double maxDist = summary.maxDistanceMeters;
+    double maxSpd = summary.maxSpeedMs;
+    double minBat = summary.minBatteryPercent;
+    int maxSats = summary.maxSatellites;
+    int minSats = summary.minSatellites > 0 ? summary.minSatellites : 999;
+    double maxWind = summary.maxWindMs;
+    double windSum = 0.0;
+    int gpsSamples = 0;
+
+    for (final s in samples) {
+      if (s.altitudeMeters > maxAlt) maxAlt = s.altitudeMeters;
+      if (s.distanceToHomeMeters > maxDist) maxDist = s.distanceToHomeMeters;
+      if (s.horizontalSpeedMs > maxSpd) maxSpd = s.horizontalSpeedMs;
+      if (s.batteryPercent > 0 && s.batteryPercent < minBat) {
+        minBat = s.batteryPercent;
+      }
+      if (s.satellites > maxSats) maxSats = s.satellites;
+      if (s.satellites > 0 && s.satellites < minSats) minSats = s.satellites;
+      if (s.windSpeedMs > maxWind) maxWind = s.windSpeedMs;
+      windSum += s.windSpeedMs;
+      if (s.gpsModeEnabled || (s.gpsLocationOk && s.satellites >= 5)) {
+        gpsSamples++;
+      }
+    }
+
+    final avgWind = windSum / samples.length;
+    final resolvedMinSats = minSats == 999 ? 0 : minSats;
+    final envMode = (gpsSamples > 0 || maxSats >= 6) ? 'GPS' : 'Indoor';
+
+    return FlightRecordSummary(
+      id: summary.id,
+      title: summary.title,
+      startedAt: summary.startedAt,
+      endedAt: summary.endedAt,
+      durationSeconds: summary.durationSeconds,
+      modeName: summary.modeName,
+      protocolName: summary.protocolName,
+      endReason: summary.endReason,
+      maxAltitudeMeters: maxAlt,
+      maxDistanceMeters: maxDist,
+      maxSpeedMs: maxSpd,
+      minBatteryPercent: minBat,
+      sampleCount: samples.length,
+      homeLatitude: summary.homeLatitude,
+      homeLongitude: summary.homeLongitude,
+      lastLatitude: summary.lastLatitude,
+      lastLongitude: summary.lastLongitude,
+      maxSatellites: maxSats,
+      minSatellites: resolvedMinSats,
+      maxWindMs: double.parse(maxWind.toStringAsFixed(1)),
+      avgWindMs: double.parse(avgWind.toStringAsFixed(1)),
+      gpsActiveSamples: gpsSamples,
+      flightEnvironmentMode: envMode,
+      filePath: summary.filePath,
+    );
+  }
+
   Map<String, dynamic> toJson() => {
-        'version': 1,
+        'version': 2,
         'summary': summary.toJson(),
         'samples': samples.map((s) => s.toJson()).toList(),
       };

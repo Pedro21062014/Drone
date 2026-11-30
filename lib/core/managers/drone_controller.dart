@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -97,6 +98,11 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   double _recMaxDist = 0;
   double _recMaxSpeed = 0;
   double _recMinBat = 100;
+  int _recMaxSats = 0;
+  int _recMinSats = 999;
+  double _recMaxWind = 0;
+  double _recWindSum = 0;
+  int _recGpsSamples = 0;
   double _recHomeLat = 0;
   double _recHomeLng = 0;
   String? _activeFlightPath;
@@ -171,6 +177,9 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
       await _frameWriteChain;
       if (_isRecordingLocal && _activeRecordingId != null) {
         _syncActiveRecordingEntry();
+      }
+      if (_activeFlightId != null && _activeFlightSamples.isNotEmpty) {
+        await _flushActiveFlightRecord(endReason: 'recording_active');
       }
       await _storage.saveMedia(_mediaItems);
       await _storage.saveSettings(_settings);
@@ -531,15 +540,25 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
           );
           _visualGuidance = guidance;
           final g = guidance.command;
+          final autoMult = math.max(0.85, mult);
           final adjusted = ControlInput(
-            throttle: (g.throttle * mult).clamp(-1.0, 1.0),
-            yaw: (g.yaw * mult).clamp(-1.0, 1.0),
-            pitch: (g.pitch * mult + _settings.pitchTrim).clamp(-1.0, 1.0),
-            roll: (g.roll * mult + _settings.rollTrim).clamp(-1.0, 1.0),
+            throttle: (g.throttle * autoMult).clamp(-1.0, 1.0),
+            yaw: (g.yaw * autoMult).clamp(-1.0, 1.0),
+            pitch: (g.pitch * autoMult + _settings.pitchTrim).clamp(-1.0, 1.0),
+            roll: (g.roll * autoMult + _settings.rollTrim).clamp(-1.0, 1.0),
             headless: _telemetry.headlessMode,
           );
           _adapter.sendControl(adjusted);
           _safeNotify();
+          return;
+        }
+
+        // Não sobrescreve comandos autônomos do adapter (GPS Follow / Órbita / Waypoint)
+        final adapterAutonomous =
+            _telemetry.flightState == DroneFlightState.followMeActive ||
+            _telemetry.flightState == DroneFlightState.orbitActive ||
+            _telemetry.flightState == DroneFlightState.waypointsActive;
+        if (adapterAutonomous && !pilotOverride) {
           return;
         }
 
@@ -559,6 +578,18 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     _rawStickInput = input;
   }
 
+  Future<void> recordTelemetrySnapshotForTest(DroneTelemetry t) async {
+    await (_storageInitFuture ?? Future.value());
+    if (_activeFlightId == null) {
+      _startFlightRecordSession();
+      _flightSampleTimer?.cancel();
+    }
+    _flightHasRealData = true;
+    _onTelemetry(t);
+    _captureFlightSample();
+    await _flushActiveFlightRecord(endReason: 'recording_active');
+  }
+
   void _onTelemetry(DroneTelemetry t) {
     _telemetry = t;
     _lastKnownDroneLatLng = LatLng(t.latitude, t.longitude);
@@ -568,6 +599,8 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
             _diagnostics.rawTelemetryPackets > 0 ||
             _diagnostics.decodedFrames > 0 ||
             t.isMotorsArmed ||
+            t.satellites > 0 ||
+            t.altitudeMeters.abs() > 0.05 ||
             t.telemetryProtocolName.isNotEmpty)) {
       _flightHasRealData = true;
     }
@@ -580,6 +613,9 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
       }
     } else if (_flightStartTime != null) {
       _saveFlightLogIfNeeded();
+      if (_activeFlightId != null && _activeFlightSamples.isNotEmpty) {
+        unawaited(_flushActiveFlightRecord(endReason: 'recording_active'));
+      }
       _autoRthTriggeredThisFlight = false;
       _rthCancelledByPilot = false;
     }
@@ -612,6 +648,11 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     _recMaxDist = 0;
     _recMaxSpeed = 0;
     _recMinBat = 100;
+    _recMaxSats = 0;
+    _recMinSats = 999;
+    _recMaxWind = 0;
+    _recWindSum = 0;
+    _recGpsSamples = 0;
     _recHomeLat = _telemetry.homeLatitude;
     _recHomeLng = _telemetry.homeLongitude;
     _activeFlightPath = null;
@@ -635,7 +676,9 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
         _connectionMode != DroneConnectionMode.simulator &&
         _diagnostics.rawTelemetryPackets == 0 &&
         _diagnostics.decodedFrames == 0 &&
-        !t.isMotorsArmed) {
+        !t.isMotorsArmed &&
+        t.satellites == 0 &&
+        t.altitudeMeters.abs() <= 0.05) {
       return;
     }
     _flightHasRealData = true;
@@ -647,13 +690,25 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     final sample = FlightSample.fromTelemetry(t, elapsedMs);
     _activeFlightSamples.add(sample);
 
-    if (t.altitudeMeters > _recMaxAlt) _recMaxAlt = t.altitudeMeters;
-    if (t.distanceToHomeMeters > _recMaxDist) {
-      _recMaxDist = t.distanceToHomeMeters;
+    if (sample.altitudeMeters > _recMaxAlt) _recMaxAlt = sample.altitudeMeters;
+    if (sample.distanceToHomeMeters > _recMaxDist) {
+      _recMaxDist = sample.distanceToHomeMeters;
     }
-    if (t.horizontalSpeedMs > _recMaxSpeed) _recMaxSpeed = t.horizontalSpeedMs;
-    if (t.batteryPercent > 0 && t.batteryPercent < _recMinBat) {
-      _recMinBat = t.batteryPercent;
+    if (sample.horizontalSpeedMs > _recMaxSpeed) {
+      _recMaxSpeed = sample.horizontalSpeedMs;
+    }
+    if (sample.batteryPercent > 0 && sample.batteryPercent < _recMinBat) {
+      _recMinBat = sample.batteryPercent;
+    }
+    if (sample.satellites > _recMaxSats) _recMaxSats = sample.satellites;
+    if (sample.satellites > 0 && sample.satellites < _recMinSats) {
+      _recMinSats = sample.satellites;
+    }
+    if (sample.windSpeedMs > _recMaxWind) _recMaxWind = sample.windSpeedMs;
+    _recWindSum += sample.windSpeedMs;
+    if (sample.gpsModeEnabled ||
+        (sample.gpsLocationOk && sample.satellites >= 5)) {
+      _recGpsSamples++;
     }
     if (t.homeLatitude != 0.0 || t.homeLongitude != 0.0) {
       _recHomeLat = t.homeLatitude;
@@ -661,8 +716,9 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     _flushCounter++;
-    // Flush periódico a cada ~5s (20 amostras @ 4 Hz) no MESMO arquivo JSON único
-    if (_flushCounter % 20 == 0 && _activeFlightSamples.length >= 4) {
+    // Flush inicial rápido (~1s) e depois a cada ~3s (12 amostras @ 4 Hz)
+    if (_flushCounter == 4 ||
+        (_flushCounter % 12 == 0 && _activeFlightSamples.length >= 4)) {
       unawaited(_flushActiveFlightRecord(endReason: 'recording_active'));
     }
   }
@@ -681,6 +737,10 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     final modeLabel = _connectionMode == DroneConnectionMode.simulator
         ? 'Simulador L900'
         : 'LYZRC L900 5G';
+    final count = _activeFlightSamples.length;
+    final avgWind = count > 0 ? _recWindSum / count : 0.0;
+    final minSats = _recMinSats == 999 ? 0 : _recMinSats;
+    final envMode = (_recGpsSamples > 0 || _recMaxSats >= 6) ? 'GPS' : 'Indoor';
     final summary = FlightRecordSummary(
       id: _activeFlightId ?? startedAt.millisecondsSinceEpoch.toString(),
       title: 'Voo $dd/$mo $hh:$mm',
@@ -696,11 +756,17 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
       maxDistanceMeters: _recMaxDist,
       maxSpeedMs: _recMaxSpeed,
       minBatteryPercent: _recMinBat,
-      sampleCount: _activeFlightSamples.length,
+      sampleCount: count,
       homeLatitude: _recHomeLat,
       homeLongitude: _recHomeLng,
       lastLatitude: last.latitude,
       lastLongitude: last.longitude,
+      maxSatellites: _recMaxSats,
+      minSatellites: minSats,
+      maxWindMs: double.parse(_recMaxWind.toStringAsFixed(1)),
+      avgWindMs: double.parse(avgWind.toStringAsFixed(1)),
+      gpsActiveSamples: _recGpsSamples,
+      flightEnvironmentMode: envMode,
       filePath: _activeFlightPath,
     );
     return FlightRecord(

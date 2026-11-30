@@ -119,7 +119,7 @@ class VisualBodyTracker {
 
   static const double _assumedHumanHeightMeters = 1.68;
   static const double _assumedCarHeightMeters = 1.52;
-  static const double _verticalFovRad = 52.0 * math.pi / 180.0;
+  static const double _verticalFovRad = 60.0 * math.pi / 180.0;
 
   final List<DetectedBody> _tracks = [];
   int _nextTrackId = 1;
@@ -608,12 +608,13 @@ class VisualBodyTracker {
     }
 
     final currDist = target.estimatedDistanceMeters;
+
     if (_lastTargetEvalAt != null && _prevTargetDistMeters != null) {
       final dt = now.difference(_lastTargetEvalAt!).inMilliseconds / 1000.0;
       if (dt >= 0.03 && dt <= 1.0) {
         final instantApproach = (_prevTargetDistMeters! - currDist) / dt;
         _smoothedApproachMs =
-            _smoothedApproachMs * 0.60 + instantApproach * 0.40;
+            _smoothedApproachMs * 0.68 + instantApproach * 0.32;
       }
     }
     _lastTargetEvalAt = now;
@@ -622,43 +623,54 @@ class VisualBodyTracker {
     // 1. Alinhamento horizontal (Yaw) para manter o corpo/carro no centro (linha reta!)
     final errX = target.centerX - 0.5;
     double yawCmd = 0.0;
-    if (errX.abs() > 0.035) {
-      yawCmd = (errX * 1.55).clamp(-0.65, 0.65);
+    if (errX.abs() > 0.04) {
+      final rawYaw = errX * 1.55;
+      yawCmd = (errX.sign * math.max(0.16, rawYaw.abs())).clamp(-0.65, 0.65);
     }
 
     // 2. Altitude travada (throttle = 0): o drone mantém a altura atual para só perseguir
     const double throttleCmd = 0.0;
 
-    // 3. Controle longitudinal (Pitch) com FREIO ATIVO se o alvo parar / se aproximar
+    // 3. Controle longitudinal (Pitch):
+    // - Só voa para trás por segurança real (zona de colisão ou aproximação rápida)
+    // - Nunca dá ré ao iniciar mais perto que 4m/2m se o alvo estiver parado
+    // - Garante piso mínimo >= 0.24 no avanço para vencer a zona morta do L900
+    final safetyFloorMeters = math.min(1.35, targetDistanceMeters * 0.62);
     final distErr = currDist - targetDistanceMeters;
     double pitchCmd = 0.0;
     bool braking = false;
 
-    if (currDist < targetDistanceMeters - 0.45) {
+    if (currDist < safetyFloorMeters) {
       braking = true;
-      pitchCmd = ((currDist - targetDistanceMeters) * 0.42).clamp(-0.65, -0.20);
-      _brakeLatchUntil = now.add(const Duration(milliseconds: 350));
-    } else if ((_smoothedApproachMs > 0.30 && distErr < 1.8) ||
-        (_lastForwardPitch > 0.12 &&
-            _smoothedApproachMs > 0.22 &&
-            distErr < 1.3)) {
+      pitchCmd =
+          ((currDist - safetyFloorMeters) * 0.45 - 0.22).clamp(-0.55, -0.22);
+      _brakeLatchUntil = now.add(const Duration(milliseconds: 220));
+    } else if ((_lastForwardPitch > 0.14 &&
+            _smoothedApproachMs > 0.50 &&
+            distErr < 0.90) ||
+        (_smoothedApproachMs > 0.85 && distErr < 0.85) ||
+        (_smoothedApproachMs > 0.45 && currDist < targetDistanceMeters - 0.55)) {
       braking = true;
-      _brakeLatchUntil = now.add(const Duration(milliseconds: 420));
-      pitchCmd = (-0.24 - _smoothedApproachMs * 0.22).clamp(-0.65, -0.22);
-    } else if (_brakeLatchUntil != null && now.isBefore(_brakeLatchUntil!)) {
+      _brakeLatchUntil = now.add(const Duration(milliseconds: 240));
+      pitchCmd = (-0.22 - _smoothedApproachMs * 0.18).clamp(-0.55, -0.22);
+    } else if (_brakeLatchUntil != null &&
+        now.isBefore(_brakeLatchUntil!) &&
+        distErr <= 0.50) {
       braking = true;
-      pitchCmd = -0.24;
-    } else if (distErr.abs() <= 0.55) {
-      pitchCmd = 0.0;
-    } else if (distErr > 0.55) {
-      double forward = ((distErr - 0.45) * 0.16).clamp(0.0, 0.58);
-      if (errX.abs() > 0.26) {
-        forward *= 0.45;
+      pitchCmd = -0.22;
+    } else if (distErr > 0.35) {
+      _brakeLatchUntil = null;
+      double forward = (0.24 + (distErr - 0.35) * 0.14).clamp(0.24, 0.68);
+      if (errX.abs() > 0.28) {
+        forward = (forward * 0.65).clamp(0.18, 0.48);
       }
-      if (_smoothedApproachMs > 0.45 && distErr < 3.0) {
-        forward = (forward - _smoothedApproachMs * 0.18).clamp(0.0, 0.58);
+      if (_smoothedApproachMs > 0.50 && distErr < 2.2) {
+        forward = (forward - _smoothedApproachMs * 0.15).clamp(0.0, 0.68);
       }
       pitchCmd = forward;
+    } else {
+      _brakeLatchUntil = null;
+      pitchCmd = 0.0;
     }
 
     _lastForwardPitch = pitchCmd > 0 ? pitchCmd : 0.0;

@@ -355,9 +355,11 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                                   color: Colors.black87,
                                   borderRadius: BorderRadius.circular(8),
                                 ),
-                                child: const Text(
-                                  'Trecho sem fix GPS (Modo Indoor / Bancada)',
-                                  style: TextStyle(
+                                child: Text(
+                                  sample!.gpsModeEnabled
+                                      ? 'Modo GPS • Aguardando coordenadas (${sample.satellites} STS)'
+                                      : 'Modo Indoor (Sem GPS)',
+                                  style: const TextStyle(
                                       color: DjiTheme.djiYellow, fontSize: 11),
                                 ),
                               ),
@@ -373,7 +375,7 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                                 borderRadius: BorderRadius.circular(8),
                               ),
                               child: Text(
-                                '${sample!.flightModeLabel.isNotEmpty ? sample.flightModeLabel : (sample.gpsModeEnabled ? "GPS" : "Indoor")} • ${sample.isMotorsArmed ? "ARMADO" : "SOLO"}',
+                                '${(sample.flightModeLabel.isNotEmpty && !(sample.flightModeLabel == "Indoor" && sample.gpsModeEnabled)) ? sample.flightModeLabel : (sample.gpsModeEnabled ? "GPS" : "Indoor")} (${sample.satellites} STS) • ${sample.isMotorsArmed ? "ARMADO" : "SOLO"}',
                                 style: TextStyle(
                                   color: sample.isMotorsArmed
                                       ? DjiTheme.djiGreen
@@ -395,8 +397,24 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          Builder(
+                            builder: (_) {
+                              final enriched = _record?.enrichedSummary() ?? widget.summary;
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: Text(
+                                  'Resumo: ${enriched.resolvedEnvironmentLabel} • Alt Máx ${enriched.maxAltitudeMeters.toStringAsFixed(1)}m • Dist ${enriched.maxDistanceMeters.toStringAsFixed(1)}m • Vel Máx ${enriched.maxSpeedMs.toStringAsFixed(1)}m/s • STS Máx ${enriched.maxSatellites} • Vento Máx ${enriched.maxWindMs.toStringAsFixed(1)}m/s',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: DjiTheme.textSecondary,
+                                    fontSize: 10.5,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
                           Wrap(
-                            spacing: 12,
+                            spacing: 10,
                             runSpacing: 6,
                             alignment: WrapAlignment.spaceAround,
                             children: [
@@ -409,13 +427,20 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                               _MetricChip('Vel V',
                                   '${sample.verticalSpeedMs.toStringAsFixed(1)} m/s'),
                               _MetricChip(
+                                'Vento',
+                                '${sample.windSpeedMs.toStringAsFixed(1)} m/s (${(sample.windSpeedMs * 3.6).toStringAsFixed(0)} km/h)',
+                                color: sample.windSpeedMs >= 6.0
+                                    ? DjiTheme.djiYellow
+                                    : Colors.white,
+                              ),
+                              _MetricChip(
                                 'Bateria',
                                 '${sample.batteryPercent.round()}% (${sample.batteryVoltage.toStringAsFixed(1)}V)',
                                 color: sample.batteryPercent <= 25
                                     ? DjiTheme.djiRed
                                     : DjiTheme.djiGreen,
                               ),
-                              _MetricChip('Sats', '${sample.satellites}'),
+                              _MetricChip('STS', '${sample.satellites}'),
                               _MetricChip('R/P/Y',
                                   '${sample.rollDeg.round()}°/${sample.pitchDeg.round()}°/${sample.yawDeg.round()}°'),
                               if (sample.sensorFaultMask != 0)

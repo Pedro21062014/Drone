@@ -375,93 +375,118 @@ class StorageManager {
     }
   }
 
-  Future<List<FlightRecordSummary>> loadFlightRecords() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getStringList(_recordsKey) ?? [];
-      final out = <FlightRecordSummary>[];
-      for (final e in raw) {
-        try {
-          final decoded = jsonDecode(e);
-          if (decoded is Map<String, dynamic>) {
-            out.add(FlightRecordSummary.fromJson(decoded));
-          }
-        } catch (_) {}
-      }
-      return out;
-    } catch (_) {
-      return [];
+  List<FlightRecordSummary> _decodeSummaryList(SharedPreferences? prefs) {
+    final raw = prefs?.getStringList(_recordsKey) ?? [];
+    final out = <FlightRecordSummary>[];
+    for (final e in raw) {
+      try {
+        final decoded = jsonDecode(e);
+        if (decoded is Map<String, dynamic>) {
+          out.add(FlightRecordSummary.fromJson(decoded));
+        }
+      } catch (_) {}
     }
+    return out;
+  }
+
+  Future<List<FlightRecordSummary>> loadFlightRecords() async {
+    final dir = await _ensureFlightRecordsDir();
+    final prefs = await _safePrefs();
+    final byId = <String, FlightRecordSummary>{};
+    final order = <String>[];
+
+    for (final s in _decodeSummaryList(prefs)) {
+      String? resolvedPath = s.filePath;
+      if (dir != null) {
+        final candidate = File('${dir.path}/flight_${s.id}.json');
+        if (resolvedPath == null || !await File(resolvedPath).exists()) {
+          if (await candidate.exists()) {
+            resolvedPath = candidate.path;
+          }
+        }
+      }
+      var cur = s.copyWith(filePath: resolvedPath);
+      if ((cur.flightEnvironmentMode.isEmpty ||
+              (cur.maxSatellites == 0 && cur.sampleCount > 0)) &&
+          resolvedPath != null) {
+        final full = await loadFlightRecordFull(cur.id, filePath: resolvedPath);
+        if (full != null && full.samples.isNotEmpty) {
+          cur = full.enrichedSummary().copyWith(filePath: resolvedPath);
+        }
+      }
+      if (!byId.containsKey(cur.id)) {
+        order.add(cur.id);
+        byId[cur.id] = cur;
+      }
+    }
+
+    // Recupera gravações no disco caso o SharedPreferences tenha sido perdido
+    if (dir != null) {
+      try {
+        await for (final entity in dir.list(followLinks: false)) {
+          if (entity is! File) continue;
+          final name = entity.uri.pathSegments.isNotEmpty
+              ? entity.uri.pathSegments.last
+              : '';
+          if (!name.startsWith('flight_') || !name.endsWith('.json')) continue;
+          try {
+            final decoded = jsonDecode(await entity.readAsString());
+            if (decoded is Map<String, dynamic>) {
+              final rec = FlightRecord.fromJson(decoded);
+              final enriched =
+                  rec.enrichedSummary().copyWith(filePath: entity.path);
+              if (!byId.containsKey(enriched.id)) {
+                order.add(enriched.id);
+                byId[enriched.id] = enriched;
+              }
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    final result = order.map((id) => byId[id]!).toList()
+      ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
+    return result;
   }
 
   /// Salva/atualiza um único arquivo JSON contínuo de voo (`flight_{id}.json`)
-  /// e atualiza o índice de resumos no `SharedPreferences`.
+  /// de forma atômica e atualiza o índice de resumos no `SharedPreferences`.
   Future<FlightRecordSummary> saveFlightRecord(FlightRecord record) async {
-    String? path = record.summary.filePath;
+    final baseSummary = record.samples.isNotEmpty
+        ? record.enrichedSummary()
+        : record.summary;
+    String? path = baseSummary.filePath;
     try {
       final dir = await _ensureFlightRecordsDir();
       if (dir != null) {
-        final file = File('${dir.path}/flight_${record.summary.id}.json');
+        final file = File('${dir.path}/flight_${baseSummary.id}.json');
+        final tmpFile = File('${dir.path}/flight_${baseSummary.id}.json.tmp');
         path = file.path;
         final updatedRecord = FlightRecord(
-          summary: FlightRecordSummary(
-            id: record.summary.id,
-            title: record.summary.title,
-            startedAt: record.summary.startedAt,
-            endedAt: record.summary.endedAt,
-            durationSeconds: record.summary.durationSeconds,
-            modeName: record.summary.modeName,
-            protocolName: record.summary.protocolName,
-            endReason: record.summary.endReason,
-            maxAltitudeMeters: record.summary.maxAltitudeMeters,
-            maxDistanceMeters: record.summary.maxDistanceMeters,
-            maxSpeedMs: record.summary.maxSpeedMs,
-            minBatteryPercent: record.summary.minBatteryPercent,
-            sampleCount: record.summary.sampleCount,
-            homeLatitude: record.summary.homeLatitude,
-            homeLongitude: record.summary.homeLongitude,
-            lastLatitude: record.summary.lastLatitude,
-            lastLongitude: record.summary.lastLongitude,
-            filePath: path,
-          ),
+          summary: baseSummary.copyWith(filePath: path),
           samples: record.samples,
         );
-        await file.writeAsString(jsonEncode(updatedRecord.toJson()), flush: true);
+        await tmpFile.writeAsString(jsonEncode(updatedRecord.toJson()), flush: true);
+        await tmpFile.rename(file.path);
       }
     } catch (_) {}
 
-    final summaryWithPath = FlightRecordSummary(
-      id: record.summary.id,
-      title: record.summary.title,
-      startedAt: record.summary.startedAt,
-      endedAt: record.summary.endedAt,
-      durationSeconds: record.summary.durationSeconds,
-      modeName: record.summary.modeName,
-      protocolName: record.summary.protocolName,
-      endReason: record.summary.endReason,
-      maxAltitudeMeters: record.summary.maxAltitudeMeters,
-      maxDistanceMeters: record.summary.maxDistanceMeters,
-      maxSpeedMs: record.summary.maxSpeedMs,
-      minBatteryPercent: record.summary.minBatteryPercent,
-      sampleCount: record.summary.sampleCount,
-      homeLatitude: record.summary.homeLatitude,
-      homeLongitude: record.summary.homeLongitude,
-      lastLatitude: record.summary.lastLatitude,
-      lastLongitude: record.summary.lastLongitude,
-      filePath: path,
-    );
+    final summaryWithPath = baseSummary.copyWith(filePath: path);
 
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final list = await loadFlightRecords();
-      list.removeWhere((r) => r.id == summaryWithPath.id);
-      list.insert(0, summaryWithPath);
-      await prefs.setStringList(
-        _recordsKey,
-        list.take(100).map((e) => jsonEncode(e.toJson())).toList(),
-      );
-      await prefs.setDouble(_lastLatKey, summaryWithPath.lastLatitude);
-      await prefs.setDouble(_lastLngKey, summaryWithPath.lastLongitude);
+      final prefs = await _safePrefs();
+      if (prefs != null) {
+        final list = _decodeSummaryList(prefs);
+        list.removeWhere((r) => r.id == summaryWithPath.id);
+        list.insert(0, summaryWithPath);
+        await prefs.setStringList(
+          _recordsKey,
+          list.take(100).map((e) => jsonEncode(e.toJson())).toList(),
+        );
+        await prefs.setDouble(_lastLatKey, summaryWithPath.lastLatitude);
+        await prefs.setDouble(_lastLngKey, summaryWithPath.lastLongitude);
+      }
     } catch (_) {}
 
     return summaryWithPath;

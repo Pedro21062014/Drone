@@ -18,6 +18,7 @@ import 'package:skyfly_l900/core/models/flight_record.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
 import 'package:skyfly_l900/core/protocol/h264_native_decoder.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
+import 'package:skyfly_l900/core/protocol/l900_udp_adapter.dart';
 import 'package:skyfly_l900/main.dart';
 import 'package:skyfly_l900/ui/screens/flight_hud_screen.dart';
 import 'package:skyfly_l900/ui/screens/flight_replay_screen.dart';
@@ -1390,5 +1391,268 @@ void main() {
     expect(ctrl2.settings.showGridlines, isFalse);
     expect(ctrl2.bodyDetectionEnabled, isFalse);
     ctrl2.dispose();
+  });
+
+  test('VisualBodyTracker Follow Me a 4m e 2m não recua com ruído e avança vencendo zona morta', () {
+    final tracker = VisualBodyTracker();
+    var now = DateTime(2026, 11, 29, 12, 0, 0);
+
+    // 1. Trava alvo em 4.2m -> avança quando se afasta para 6.8m
+    tracker.updateDetections([
+      RawBodyBox(
+        x: 0.44,
+        y: 0.25,
+        w: 0.12,
+        h: VisualBodyTracker.heightForDistance(4.2),
+        confidence: 0.92,
+      ),
+    ], now);
+    final locked4 = tracker.lockTargetAtNormalizedPoint(const Offset(0.50, 0.40));
+    expect(locked4, isNotNull);
+
+    for (int i = 0; i < 3; i++) {
+      now = now.add(const Duration(milliseconds: 220));
+      tracker.updateDetections([
+        RawBodyBox(
+          x: 0.46,
+          y: 0.30,
+          w: 0.08,
+          h: VisualBodyTracker.heightForDistance(6.8),
+          confidence: 0.92,
+        ),
+      ], now);
+    }
+    final advance4m = tracker.computeGuidance(
+      mode: VisualTrackMode.followStraight,
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(advance4m.targetVisible, isTrue);
+    expect(advance4m.isBraking, isFalse);
+    expect(advance4m.command.pitch, greaterThan(0.16));
+    expect(advance4m.command.roll, 0.0);
+    expect(advance4m.command.throttle, 0.0);
+
+    // 2. Oscilações pequenas em torno de 4.0m não geram recuo
+    final trackerNoise = VisualBodyTracker();
+    var tNoise = DateTime(2026, 11, 29, 12, 2, 0);
+    trackerNoise.updateDetections([
+      RawBodyBox(
+        x: 0.44,
+        y: 0.25,
+        w: 0.12,
+        h: VisualBodyTracker.heightForDistance(4.0),
+        confidence: 0.92,
+      ),
+    ], tNoise);
+    trackerNoise.lockTargetAtNormalizedPoint(const Offset(0.50, 0.40));
+    for (int i = 0; i < 6; i++) {
+      tNoise = tNoise.add(const Duration(milliseconds: 120));
+      final d = i.isEven ? 4.15 : 3.85;
+      trackerNoise.updateDetections([
+        RawBodyBox(
+          x: 0.44,
+          y: 0.25,
+          w: 0.12,
+          h: VisualBodyTracker.heightForDistance(d),
+          confidence: 0.92,
+        ),
+      ], tNoise);
+      final g = trackerNoise.computeGuidance(
+        mode: VisualTrackMode.followStraight,
+        targetDistanceMeters: 4.0,
+        now: tNoise,
+      );
+      expect(g.command.pitch, greaterThanOrEqualTo(0.0));
+    }
+
+    // 3. Follow Me a 2m: vence zona morta para frente e freia se aproximar rápido
+    final tracker2 = VisualBodyTracker();
+    var t2 = DateTime(2026, 11, 29, 12, 5, 0);
+    tracker2.updateDetections([
+      RawBodyBox(
+        x: 0.42,
+        y: 0.16,
+        w: 0.16,
+        h: VisualBodyTracker.heightForDistance(2.0),
+        confidence: 0.93,
+      ),
+    ], t2);
+    tracker2.lockTargetAtNormalizedPoint(const Offset(0.50, 0.45));
+
+    // Pessoa se afasta para 3.6m
+    for (int i = 0; i < 4; i++) {
+      t2 = t2.add(const Duration(milliseconds: 220));
+      tracker2.updateDetections([
+        RawBodyBox(
+          x: 0.44,
+          y: 0.24,
+          w: 0.12,
+          h: VisualBodyTracker.heightForDistance(3.6),
+          confidence: 0.93,
+        ),
+      ], t2);
+    }
+    final advance2m = tracker2.computeGuidance(
+      mode: VisualTrackMode.followStraight,
+      targetDistanceMeters: 2.0,
+      now: t2,
+    );
+    expect(advance2m.targetVisible, isTrue);
+    expect(advance2m.isBraking, isFalse);
+    expect(advance2m.command.pitch, greaterThanOrEqualTo(0.18));
+
+    // Aproxima rapidamente de 3.2m -> 1.1m -> proteção anticolisão freia (pitch < 0)
+    for (int i = 0; i < 4; i++) {
+      t2 = t2.add(const Duration(milliseconds: 140));
+      final d = 3.2 - i * 0.7;
+      tracker2.updateDetections([
+        RawBodyBox(
+          x: 0.34,
+          y: 0.05,
+          w: 0.32,
+          h: VisualBodyTracker.heightForDistance(d),
+          confidence: 0.95,
+        ),
+      ], t2);
+      tracker2.computeGuidance(
+        mode: VisualTrackMode.followStraight,
+        targetDistanceMeters: 2.0,
+        now: t2,
+      );
+    }
+    final brake2m = tracker2.computeGuidance(
+      mode: VisualTrackMode.followStraight,
+      targetDistanceMeters: 2.0,
+      now: t2.add(const Duration(milliseconds: 80)),
+    );
+    expect(brake2m.isBraking, isTrue);
+    expect(brake2m.command.pitch, lessThan(0.0));
+  });
+
+  testWidgets(
+      'Registros de voo mantêm modo GPS e gravam altitude, STS e vento mesmo após reiniciar',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late DroneController ctrl;
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('skyfly_gps_rec_');
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmpDir);
+      ctrl = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrl.refreshMediaAlbum();
+    });
+
+    addTearDown(() async {
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      await tester.runAsync(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+    });
+
+    // 1. Adapter L900 promove GPS quando há fix válido (FH> 0x65 sats=14 + fineBit), respeitando override Indoor manual
+    final adapter = L900UdpAdapter();
+    final fh65 = Uint8List(36);
+    fh65[0] = 0x46;
+    fh65[1] = 0x48;
+    fh65[2] = 0x3E;
+    fh65[3] = 0x65;
+    fh65[4] = 24;
+    fh65[12] = 0x00; // flagBit1 == 0 (sem bit explícito de modo)
+    fh65[19] = 14; // 14 sats
+    fh65[20] = 0x01; // gpsFineBit0 == 1
+    final tPromoted = adapter.ingestRawTelemetryForTest(fh65);
+    expect(tPromoted.gpsModeEnabled, isTrue);
+    expect(tPromoted.flightModeLabel, 'GPS');
+
+    await tester.runAsync(() => adapter.setGpsMode(false));
+    final tIndoor = adapter.ingestRawTelemetryForTest(fh65);
+    expect(tIndoor.gpsModeEnabled, isFalse);
+    expect(tIndoor.flightModeLabel, 'Indoor');
+    adapter.dispose();
+
+    // 2. Grava amostra com GPS ativo, altitude 24.5m, 15 satélites e vento estimado
+    await tester.runAsync(() async {
+      await ctrl.recordTelemetrySnapshotForTest(
+        const DroneTelemetry(
+          isConnected: true,
+          isMotorsArmed: true,
+          gpsModeEnabled: true,
+          flightModeLabel: 'GPS',
+          satellites: 15,
+          altitudeMeters: 24.5,
+          distanceToHomeMeters: 48.0,
+          horizontalSpeedMs: 1.8,
+          verticalSpeedMs: 0.8,
+          batteryPercent: 78.0,
+          pitchDeg: 14.0,
+          rollDeg: 6.0,
+          latitude: -22.5781,
+          longitude: -45.8872,
+          homeLatitude: -22.5780,
+          homeLongitude: -45.8870,
+          telemetryProtocolName: 'FH>',
+        ),
+      );
+      await ctrl.disconnect();
+    });
+    ctrl.dispose();
+
+    // 3. Mesmo perdendo SharedPreferences, StorageManager recupera JSON do disco com GPS + STS + Vento
+    SharedPreferences.setMockInitialValues({});
+    late List<FlightRecordSummary> recovered;
+    await tester.runAsync(() async {
+      final storage = StorageManager()..setOverrideDocsDirForTest(tmpDir);
+      recovered = await storage.loadFlightRecords();
+    });
+    expect(recovered.length, 1);
+    final rec = recovered.first;
+    expect(rec.resolvedEnvironmentLabel, 'GPS');
+    expect(rec.maxAltitudeMeters, closeTo(24.5, 0.1));
+    expect(rec.maxSatellites, 15);
+    expect(rec.maxWindMs, greaterThan(0.0));
+
+    // 4. Novo controlador carrega e renderiza ProfileScreen + FlightReplayScreen corretamente
+    late DroneController ctrlView;
+    await tester.runAsync(() async {
+      ctrlView = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrlView.refreshMediaAlbum();
+    });
+    expect(ctrlView.flightRecords.length, 1);
+    final summary = ctrlView.flightRecords.first;
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrlView,
+        child: MaterialApp(key: UniqueKey(), home: const ProfileScreen()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(find.text('GPS'), findsWidgets);
+    expect(find.textContaining('Alt Máx: 24.5m'), findsOneWidget);
+    expect(find.textContaining('STS: 15 sats'), findsOneWidget);
+    expect(find.textContaining('Vento:'), findsOneWidget);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrlView,
+        child: MaterialApp(
+          key: UniqueKey(),
+          home: FlightReplayScreen(summary: summary),
+        ),
+      ),
+    );
+    for (int i = 0; i < 8; i++) {
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+      });
+      await tester.pump();
+    }
+    expect(find.textContaining('STS Máx 15'), findsOneWidget);
+    expect(find.textContaining('Vento Máx'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    ctrlView.dispose();
   });
 }

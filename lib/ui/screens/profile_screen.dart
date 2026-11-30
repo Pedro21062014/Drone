@@ -206,13 +206,48 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 child: ListTile(
                   leading: const Icon(Icons.play_circle_fill,
                       color: DjiTheme.primaryBlue, size: 30),
-                  title: Text(
-                    '${rec.title} • ${rec.durationSeconds}s',
-                    style: const TextStyle(
-                        fontSize: 13.5, fontWeight: FontWeight.w600),
+                  title: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          '${rec.title} • ${rec.durationSeconds}s',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 13.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: (rec.isGpsFlight
+                                  ? DjiTheme.djiGreen
+                                  : DjiTheme.djiYellow)
+                              .withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color: rec.isGpsFlight
+                                ? DjiTheme.djiGreen
+                                : DjiTheme.djiYellow,
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Text(
+                          rec.resolvedEnvironmentLabel,
+                          style: TextStyle(
+                            color: rec.isGpsFlight
+                                ? DjiTheme.djiGreen
+                                : DjiTheme.djiYellow,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                   subtitle: Text(
-                    'Alt Máx: ${rec.maxAltitudeMeters.toStringAsFixed(1)}m | Dist: ${rec.maxDistanceMeters.toStringAsFixed(1)}m | ${rec.sampleCount} pts\n${rec.endReasonLabel}',
+                    'Alt Máx: ${rec.maxAltitudeMeters.toStringAsFixed(1)}m | Dist: ${rec.maxDistanceMeters.toStringAsFixed(1)}m | Vel: ${rec.maxSpeedMs.toStringAsFixed(1)}m/s\nSTS: ${rec.maxSatellites} sats | Vento: ${rec.maxWindMs.toStringAsFixed(1)}m/s | Bat Mín: ${rec.minBatteryPercent.round()}% • ${rec.sampleCount} pts',
                     style: const TextStyle(
                         fontSize: 11, color: DjiTheme.textSecondary),
                   ),

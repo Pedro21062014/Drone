@@ -1407,7 +1407,7 @@ class L900TelemetryParser {
     }
 
     // 0x8C (140): Posição GPS, altitude ((u2 - 1000)/10), distância, vel H/V (`d.b1`)
-    if (type == 0x8C && data.length >= 16) {
+    if (type == 0x8C && data.length >= 15) {
       final lngRaw = L900ProtocolConfig.i32le(data[3], data[4], data[5], data[6]);
       final latRaw = L900ProtocolConfig.i32le(data[7], data[8], data[9], data[10]);
       final S = L900ProtocolConfig.msbBits(data[12]);
@@ -1419,7 +1419,9 @@ class L900TelemetryParser {
       final alt = (L900ProtocolConfig.u16be(altHi, data[11]) - 1000) / 10.0;
       final dist = L900ProtocolConfig.u16be(distHi, distLo) / 10.0;
       final hSpd = L900ProtocolConfig.packMsbBits([0, S3[0], S3[1], S3[2], S3[3], S3[4], S3[5], S3[6]]) / 10.0;
-      final vSpd = (data.length > 15 ? data[15].toSigned(8) : 0) / 10.0;
+      final vSpd = (data.length >= 17 || (data.length >= 16 && len >= 13))
+          ? data[15].toSigned(8) / 10.0
+          : null;
       final lat = latRaw / 1e7;
       final lng = lngRaw / 1e7;
       final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
@@ -1432,7 +1434,8 @@ class L900TelemetryParser {
         altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
         distanceToHomeMeters: (dist >= 0.0 && dist <= 5000.0) ? dist : null,
         horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
-        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        verticalSpeedMs:
+            (vSpd != null && vSpd.abs() <= 25.0) ? vSpd : null,
         telemetryProtocolName: 'HY 0x58',
         sourceTag: 'RxDrone HY 0x58:0x8C',
       );
@@ -1518,13 +1521,13 @@ class L900TelemetryParser {
     }
 
     // 0x9D (157) e 0xAC (172): GPS lat/lon/alt/dist/vel (`d.f1` / `d.g1`)
-    if (type == 0x9D && data.length >= 17) {
+    if (type == 0x9D && data.length >= 16) {
       final lng = L900ProtocolConfig.i32le(data[3], data[4], data[5], data[6]) / 1e7;
       final lat = L900ProtocolConfig.i32le(data[7], data[8], data[9], data[10]) / 1e7;
       final alt = L900ProtocolConfig.i16be(data[12], data[11]) / 10.0;
       final dist = L900ProtocolConfig.u16be(data[14], data[13]).toDouble();
       final hSpd = (data[15] & 0xFF) / 10.0;
-      final vSpd = data[16].toSigned(8) / 10.0;
+      final vSpd = data.length >= 17 ? data[16].toSigned(8) / 10.0 : null;
       final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
           lat.abs() <= 90.0 &&
           lng.abs() <= 180.0;
@@ -1535,19 +1538,22 @@ class L900TelemetryParser {
         altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
         distanceToHomeMeters: (dist >= 0.0 && dist <= 5000.0) ? dist : null,
         horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
-        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        verticalSpeedMs:
+            (vSpd != null && vSpd.abs() <= 25.0) ? vSpd : null,
         telemetryProtocolName: 'HY 0x58',
         sourceTag: 'RxDrone HY 0x58:0x9D',
       );
     }
 
-    if (type == 0xAC && data.length >= 19) {
+    if (type == 0xAC && data.length >= 17) {
       final lng = L900ProtocolConfig.i32le(data[3], data[4], data[5], data[6]) / 1e7;
       final lat = L900ProtocolConfig.i32le(data[7], data[8], data[9], data[10]) / 1e7;
       final alt = (L900ProtocolConfig.u16be(data[12], data[11]) - 1000) / 10.0;
       final dist = L900ProtocolConfig.u16be(data[14], data[13]).toDouble();
       final hSpd = L900ProtocolConfig.u16be(data[16], data[15]) / 10.0;
-      final vSpd = L900ProtocolConfig.i16be(data[18], data[17]) / 10.0;
+      final vSpd = data.length >= 19
+          ? L900ProtocolConfig.i16be(data[18], data[17]) / 10.0
+          : null;
       final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
           lat.abs() <= 90.0 &&
           lng.abs() <= 180.0;
@@ -1558,7 +1564,8 @@ class L900TelemetryParser {
         altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
         distanceToHomeMeters: (dist >= 0.0 && dist <= 5000.0) ? dist : null,
         horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
-        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        verticalSpeedMs:
+            (vSpd != null && vSpd.abs() <= 25.0) ? vSpd : null,
         telemetryProtocolName: 'HY 0x58',
         sourceTag: 'RxDrone HY 0x58:0xAC',
       );
