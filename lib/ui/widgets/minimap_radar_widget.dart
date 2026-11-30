@@ -129,6 +129,12 @@ class _MiniMapViewState extends State<_MiniMapView> {
   bool _satellite = true;
 
   @override
+  void initState() {
+    super.initState();
+    OfflineMapCacheManager.instance.ensureInitialized();
+  }
+
+  @override
   void didUpdateWidget(covariant _MiniMapView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.telemetry.latitude != widget.telemetry.latitude ||
@@ -159,7 +165,9 @@ class _MiniMapViewState extends State<_MiniMapView> {
           mapController: _mapController,
           options: MapOptions(
             initialCenter: dronePos,
-            initialZoom: 16.5,
+            initialZoom: 16.0,
+            minZoom: 3,
+            maxZoom: 19,
             backgroundColor: const Color(0xFF1A202B),
             interactionOptions: const InteractionOptions(
               flags: InteractiveFlag.none,

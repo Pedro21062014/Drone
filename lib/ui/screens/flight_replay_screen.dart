@@ -265,7 +265,10 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                             mapController: _mapController,
                             options: MapOptions(
                               initialCenter: mapCenter,
-                              initialZoom: 17.0,
+                              initialZoom: 16.5,
+                              minZoom: 3,
+                              maxZoom: 19,
+                              backgroundColor: const Color(0xFF141922),
                             ),
                             children: [
                               TileLayer(

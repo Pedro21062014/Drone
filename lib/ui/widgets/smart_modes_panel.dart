@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/managers/drone_controller.dart';
+import '../../core/managers/visual_body_tracker.dart';
 import '../../core/models/drone_telemetry.dart';
-import '../../core/protocol/drone_protocol_adapter.dart';
 import '../../core/theme/dji_theme.dart';
 
 class SmartModesPanel extends StatefulWidget {
@@ -21,17 +21,19 @@ class SmartModesPanel extends StatefulWidget {
 }
 
 class _SmartModesPanelState extends State<SmartModesPanel> {
-  double _orbitRadius = 15.0;
-  final double _orbitSpeed = 3.5;
-  final double _orbitAlt = 25.0;
-  bool _orbitClockwise = true;
-  double _followDist = 8.0;
+  double _gpsFollowDist = 8.0;
 
   @override
   Widget build(BuildContext context) {
-    final t = widget.controller.telemetry;
+    final ctrl = widget.controller;
+    final t = ctrl.telemetry;
+    final isOrbit = ctrl.visualTrackMode == VisualTrackMode.orbit;
+    final isRunning = ctrl.visualTrackingRunning;
+    final locked = ctrl.lockedBody;
+
     return Container(
-      width: 310,
+      width: 325,
+      constraints: const BoxConstraints(maxHeight: 330),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: DjiTheme.hudGlassStrong,
@@ -47,142 +49,250 @@ class _SmartModesPanelState extends State<SmartModesPanel> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 const Text(
-                  'Modos Inteligentes L900',
+                  'Modos Inteligentes & Rastreio',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                 ),
                 IconButton(
                   icon: const Icon(Icons.close, size: 18),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
                   onPressed: widget.onClose,
                 ),
               ],
             ),
             const Divider(color: Colors.white12),
-            // Headless
+
+            // 1. Detecção de Corpos Humanos (Verde -> Vermelho)
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('Modo Headless (Sem Cabeça)',
-                  style: TextStyle(fontSize: 13)),
-              value: t.headlessMode,
-              onChanged: (v) => widget.controller.setHeadless(v),
+              dense: true,
+              title: const Text('Detecção de Corpos Humanos',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+              subtitle: Text(
+                locked != null
+                    ? 'Alvo #${locked.id} travado em VERMELHO (${locked.estimatedDistanceMeters.toStringAsFixed(1)}m)'
+                    : 'Segure (pressão longa) sobre um contorno verde p/ travar',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  color: locked != null
+                      ? DjiTheme.djiRed
+                      : DjiTheme.djiGreen,
+                ),
+              ),
+              value: ctrl.bodyDetectionEnabled,
+              onChanged: ctrl.setBodyDetectionEnabled,
             ),
-            // Follow Me
-            const Text('1. Follow Me (Seguir Piloto)',
+
+            const SizedBox(height: 6),
+            const Text('Modo de Rastreamento do Alvo',
                 style: TextStyle(
                     color: DjiTheme.primaryBlue,
                     fontWeight: FontWeight.bold,
                     fontSize: 12)),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(
+                      child: Text('Follow (Linha Reta)',
+                          style: TextStyle(fontSize: 11)),
+                    ),
+                    selected: !isOrbit,
+                    onSelected: (_) =>
+                        ctrl.setVisualTrackMode(VisualTrackMode.followStraight),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(
+                      child: Text('Órbita 360°', style: TextStyle(fontSize: 11)),
+                    ),
+                    selected: isOrbit,
+                    onSelected: (_) =>
+                        ctrl.setVisualTrackMode(VisualTrackMode.orbit),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+
+            // Distância Follow Me (com freio ativo contra colisão)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('Distância Follow Me (com freio)',
+                    style: TextStyle(fontSize: 11, color: Colors.white70)),
+                Text('${ctrl.visualFollowDistanceMeters.round()} m',
+                    style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                        color: DjiTheme.djiGreen)),
+              ],
+            ),
             Slider(
-              value: _followDist,
+              value: ctrl.visualFollowDistanceMeters,
+              min: 2,
+              max: 15,
+              divisions: 13,
+              onChanged: ctrl.setVisualFollowDistance,
+            ),
+
+            // Distância e direção da Órbita
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('Distância do Alvo na Órbita',
+                    style: TextStyle(fontSize: 11, color: Colors.white70)),
+                Text('${ctrl.visualOrbitDistanceMeters.round()} m',
+                    style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.bold,
+                        color: DjiTheme.djiYellow)),
+              ],
+            ),
+            Slider(
+              value: ctrl.visualOrbitDistanceMeters,
+              min: 3,
+              max: 15,
+              divisions: 12,
+              onChanged: ctrl.setVisualOrbitDistance,
+            ),
+            if (isOrbit) ...[
+              Row(
+                children: [
+                  ChoiceChip(
+                    label:
+                        const Text('Horário', style: TextStyle(fontSize: 11)),
+                    selected: ctrl.visualOrbitClockwise,
+                    onSelected: (_) => ctrl.setVisualOrbitClockwise(true),
+                  ),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    label: const Text('Anti-Horário',
+                        style: TextStyle(fontSize: 11)),
+                    selected: !ctrl.visualOrbitClockwise,
+                    onSelected: (_) => ctrl.setVisualOrbitClockwise(false),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+            ],
+
+            // Botão Iniciar / Parar
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor:
+                          isRunning ? DjiTheme.djiRed : DjiTheme.djiGreen,
+                      foregroundColor: isRunning ? Colors.white : Colors.black,
+                    ),
+                    onPressed: () async {
+                      if (isRunning) {
+                        await ctrl.stopVisualTracking();
+                      } else {
+                        final started = await ctrl.startVisualTracking();
+                        if (!started && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              backgroundColor: DjiTheme.djiRed,
+                              content: Text(
+                                'Segure um corpo verde na câmera para selecioná-lo em vermelho antes de iniciar.',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          );
+                          return;
+                        }
+                      }
+                      widget.onClose();
+                    },
+                    icon: Icon(
+                      isRunning ? Icons.stop : Icons.play_arrow,
+                      size: 18,
+                    ),
+                    label: Text(
+                      isRunning ? 'Parar' : 'Iniciar',
+                      style: const TextStyle(
+                          fontWeight: FontWeight.bold, fontSize: 12.5),
+                    ),
+                  ),
+                ),
+                if (locked != null && !isRunning) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: ctrl.unlockBody,
+                    child: const Text('Limpar', style: TextStyle(fontSize: 11)),
+                  ),
+                ],
+              ],
+            ),
+
+            const Divider(color: Colors.white12, height: 18),
+
+            // Headless
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('Modo Headless (Sem Cabeça)',
+                  style: TextStyle(fontSize: 12)),
+              value: t.headlessMode,
+              onChanged: ctrl.setHeadless,
+            ),
+
+            // GPS Follow (celular)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('Follow por GPS do Celular',
+                    style: TextStyle(fontSize: 11, color: Colors.white70)),
+                Text('${_gpsFollowDist.round()} m',
+                    style: const TextStyle(fontSize: 11)),
+              ],
+            ),
+            Slider(
+              value: _gpsFollowDist,
               min: 4,
               max: 25,
-              label: '${_followDist.round()} m',
-              onChanged: (v) => setState(() => _followDist = v),
+              onChanged: (v) => setState(() => _gpsFollowDist = v),
             ),
             Row(
               children: [
                 Expanded(
-                  child: ElevatedButton(
+                  child: OutlinedButton(
                     onPressed: () {
                       if (t.flightState == DroneFlightState.followMeActive) {
-                        widget.controller.stopFollowMe();
+                        ctrl.stopFollowMe();
                       } else {
-                        widget.controller.startGpsFollowMe(
-                          minDistanceMeters: _followDist,
-                        );
+                        ctrl.startGpsFollowMe(
+                            minDistanceMeters: _gpsFollowDist);
                       }
                       widget.onClose();
                     },
                     child: Text(
                       t.flightState == DroneFlightState.followMeActive
                           ? 'Parar GPS Follow'
-                          : 'GPS Follow',
-                      style: const TextStyle(fontSize: 12),
+                          : 'Iniciar GPS Follow',
+                      style: const TextStyle(fontSize: 11.5),
                     ),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: OutlinedButton(
+                  child: OutlinedButton.icon(
                     onPressed: () {
-                      widget.controller.toggleVisualFollow(
-                          !widget.controller.visualFollowActive);
                       widget.onClose();
+                      widget.onOpenWaypoints();
                     },
-                    child: Text(
-                      widget.controller.visualFollowActive
-                          ? 'Parar Visual'
-                          : 'Visual [•]',
-                      style: const TextStyle(fontSize: 12),
-                    ),
+                    icon: const Icon(Icons.route, size: 15),
+                    label: const Text('Waypoints',
+                        style: TextStyle(fontSize: 11.5)),
                   ),
                 ),
               ],
-            ),
-            const SizedBox(height: 12),
-            // Órbita 360°
-            const Text('2. Órbita 360° (POI / Circle)',
-                style: TextStyle(
-                    color: DjiTheme.primaryBlue,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12)),
-            Text(
-                'Raio: ${_orbitRadius.round()}m | Vel: ${_orbitSpeed.toStringAsFixed(1)}m/s | Alt: ${_orbitAlt.round()}m',
-                style: const TextStyle(
-                    fontSize: 11, color: DjiTheme.textSecondary)),
-            Slider(
-              value: _orbitRadius,
-              min: 5,
-              max: 40,
-              onChanged: (v) => setState(() => _orbitRadius = v),
-            ),
-            Row(
-              children: [
-                ChoiceChip(
-                  label: const Text('Horário', style: TextStyle(fontSize: 11)),
-                  selected: _orbitClockwise,
-                  onSelected: (_) => setState(() => _orbitClockwise = true),
-                ),
-                const SizedBox(width: 6),
-                ChoiceChip(
-                  label: const Text('Anti-Horário',
-                      style: TextStyle(fontSize: 11)),
-                  selected: !_orbitClockwise,
-                  onSelected: (_) => setState(() => _orbitClockwise = false),
-                ),
-                const Spacer(),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                      backgroundColor: DjiTheme.djiGreen),
-                  onPressed: () {
-                    widget.controller.startOrbit(
-                      OrbitConfig(
-                        centerLat: t.latitude,
-                        centerLng: t.longitude,
-                        radiusMeters: _orbitRadius,
-                        speedMs: _orbitSpeed,
-                        altitudeMeters: _orbitAlt,
-                        clockwise: _orbitClockwise,
-                      ),
-                    );
-                    widget.onClose();
-                  },
-                  child: const Text('Iniciar',
-                      style: TextStyle(color: Colors.black, fontSize: 12)),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            // Waypoints
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                onPressed: () {
-                  widget.onClose();
-                  widget.onOpenWaypoints();
-                },
-                icon: const Icon(Icons.route),
-                label: const Text('3. Abrir Mapa de Waypoints'),
-              ),
             ),
           ],
         ),

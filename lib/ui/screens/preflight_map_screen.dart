@@ -148,7 +148,13 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
             children: [
               FlutterMap(
                 mapController: _mapController,
-                options: MapOptions(initialCenter: center, initialZoom: 14.5),
+                options: MapOptions(
+                  initialCenter: center,
+                  initialZoom: 14.5,
+                  minZoom: 3,
+                  maxZoom: 19,
+                  backgroundColor: const Color(0xFF141922),
+                ),
                 children: [
                   TileLayer(
                     urlTemplate: _satellite

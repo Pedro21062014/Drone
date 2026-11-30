@@ -11,6 +11,7 @@ import 'package:skyfly_l900/core/managers/drone_controller.dart';
 import 'package:skyfly_l900/core/managers/offline_map_cache_manager.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
 import 'package:skyfly_l900/core/managers/storage_manager.dart';
+import 'package:skyfly_l900/core/managers/visual_body_tracker.dart';
 import 'package:skyfly_l900/core/models/drone_telemetry.dart';
 import 'package:skyfly_l900/core/models/flight_log.dart';
 import 'package:skyfly_l900/core/models/flight_record.dart';
@@ -18,6 +19,7 @@ import 'package:skyfly_l900/core/models/flight_settings.dart';
 import 'package:skyfly_l900/core/protocol/h264_native_decoder.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
 import 'package:skyfly_l900/main.dart';
+import 'package:skyfly_l900/ui/screens/flight_hud_screen.dart';
 import 'package:skyfly_l900/ui/screens/flight_replay_screen.dart';
 import 'package:skyfly_l900/ui/screens/profile_screen.dart';
 
@@ -962,6 +964,198 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+    ctrl.dispose();
+  });
+
+  test('FH> e 0x8B não alternam Indoor/GPS por contagem de satélites sem bit de modo', () {
+    final fhInit = L900ProtocolConfig.buildFhCommandPacket(
+      L900ProtocolConfig.funcPosiInitGps,
+      0,
+    );
+    expect(fhInit[3], L900ProtocolConfig.funcPosiInitGps);
+    expect(fhInit[6], 0);
+
+    // Pacote FH> 0x65 (>=30B) com sats=11, gpsLocationOk=true e flagBit1=0 (sem bit de modo)
+    final fh65 = Uint8List(36);
+    fh65[0] = 0x46;
+    fh65[1] = 0x48;
+    fh65[2] = 0x3E;
+    fh65[3] = 0x65;
+    fh65[4] = 24;
+    fh65[5] = 0x00;
+    fh65[12] = 0x00; // flagBit1 == 0
+    fh65[19] = 11; // 11 sats
+    fh65[20] = 0x01; // gpsFineBit0
+    final pFh = L900TelemetryParser.parseUdp(fh65);
+    expect(pFh.hasUpdate, isTrue);
+    expect(pFh.satellites, 11);
+    expect(pFh.gpsModeEnabled, isNull);
+
+    // Pacote HY 0x58:0x8B (len=11, 14 bytes) com gpsMode=0 e sats=12 -> gpsModeEnabled deve ser null
+    final hy8b = Uint8List(14);
+    hy8b[0] = 0x58;
+    hy8b[1] = 0x8B;
+    hy8b[2] = 11;
+    // S8 (hy8b[11]) bit 7 (S8[0]=1 -> val 4) e S9 (hy8b[12]) bit 0 (S9[7]=1 -> val 8) -> sats = 12
+    hy8b[11] = 0x80;
+    hy8b[12] = 0x01;
+    hy8b[13] = 0x00; // gpsMode = 0 (não definido)
+    final p8b = L900TelemetryParser.parseUdp(hy8b);
+    expect(p8b.hasUpdate, isTrue);
+    expect(p8b.satellites, 12);
+    expect(p8b.gpsModeEnabled, isNull);
+  });
+
+  test('OfflineMapCacheManager faz fallback multi-zoom de tile pai e prioriza cache no Wi-Fi do drone', () async {
+    final tmpDir = await Directory.systemTemp.createTemp('skyfly_tile_parent_');
+    addTearDown(() async {
+      OfflineMapCacheManager.instance.setDroneWifiOfflineHint(false);
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+    });
+
+    final mgr = OfflineMapCacheManager.instance;
+    mgr.setOverrideRootDirForTest(tmpDir);
+    await mgr.ensureInitialized();
+    mgr.setDroneWifiOfflineHint(true);
+    expect(mgr.shouldPreferCacheOverNetwork, isTrue);
+
+    // Grava apenas tile pai em zoom 15 (x=100, y=200) -> filhos em z=17 devem resolver sub-região 0.25x0.25
+    final parentFile = File('${tmpDir.path}/satellite/15/100/200.tile');
+    await parentFile.parent.create(recursive: true);
+    await parentFile.writeAsBytes(List.filled(128, 42));
+
+    // Filho em z=17: x = 100*4 + 3 = 403, y = 200*4 + 1 = 801
+    final hit = await mgr.lookupCachedTileOrParent('satellite', 17, 403, 801);
+    expect(hit, isNotNull);
+    expect(hit!.dz, 2);
+    expect(hit.subX, 3);
+    expect(hit.subY, 1);
+
+    // Cross-layer fallback (ex.: minimapa alternado para mapa de ruas sem baixar camada street)
+    final crossHit = await mgr.lookupCachedTileOrParent('street', 15, 100, 200);
+    expect(crossHit, isNotNull);
+    expect(crossHit!.dz, 0);
+  });
+
+  test('VisualBodyTracker detecta corpos, trava alvo, segue em linha reta, freia ao parar e orbita', () {
+    final tracker = VisualBodyTracker();
+    final t0 = DateTime(2026, 11, 29, 12, 0, 0);
+
+    // 1. Detecta 2 corpos e trava o da direita por pressão longa
+    final body1Height = VisualBodyTracker.heightForDistance(10.0);
+    final body2Height = VisualBodyTracker.heightForDistance(12.0);
+    tracker.updateDetections([
+      RawBodyBox(x: 0.20, y: 0.35, w: 0.10, h: body1Height),
+      RawBodyBox(x: 0.62, y: 0.35, w: 0.10, h: body2Height),
+    ], t0);
+    expect(tracker.tracks.length, 2);
+
+    final locked = tracker.lockTargetAtNormalizedPoint(const Offset(0.67, 0.45));
+    expect(locked, isNotNull);
+    expect(tracker.lockedTargetId, locked!.id);
+
+    // 2. Follow Me em linha reta (roll == 0, yaw alinha ao alvo, pitch avança)
+    final gFollow = tracker.computeGuidance(
+      mode: VisualTrackMode.followStraight,
+      targetDistanceMeters: 5.0,
+      now: t0.add(const Duration(milliseconds: 120)),
+    );
+    expect(gFollow.command.roll, 0.0);
+    expect(gFollow.command.yaw, greaterThan(0.0));
+    expect(gFollow.command.pitch, greaterThan(0.0));
+    expect(gFollow.isBraking, isFalse);
+
+    // 3. Alvo para e drone se aproxima em sequência -> deve ativar FREIO (pitch negativo, isBraking=true)
+    for (int step = 1; step <= 4; step++) {
+      final d = 7.0 - step * 0.75; // 6.25 -> 5.50 -> 4.75 -> 4.00m
+      tracker.updateDetections([
+        RawBodyBox(
+          x: 0.44,
+          y: 0.30,
+          w: 0.12,
+          h: VisualBodyTracker.heightForDistance(d),
+        ),
+      ], t0.add(Duration(milliseconds: 120 + step * 110)));
+      tracker.computeGuidance(
+        mode: VisualTrackMode.followStraight,
+        targetDistanceMeters: 5.0,
+        now: t0.add(Duration(milliseconds: 120 + step * 110)),
+      );
+    }
+
+    final gBrake = tracker.computeGuidance(
+      mode: VisualTrackMode.followStraight,
+      targetDistanceMeters: 5.0,
+      now: t0.add(const Duration(milliseconds: 620)),
+    );
+    expect(gBrake.isBraking, isTrue);
+    expect(gBrake.command.pitch, lessThan(0.0));
+
+    // 4. Órbita visual gera movimento tangencial (roll != 0) mantendo distância da órbita
+    final gOrbit = tracker.computeGuidance(
+      mode: VisualTrackMode.orbit,
+      targetDistanceMeters: 7.0,
+      orbitSpeedMs: 3.5,
+      orbitClockwise: true,
+      now: t0.add(const Duration(milliseconds: 720)),
+    );
+    expect(gOrbit.command.roll, greaterThan(0.15));
+  });
+
+  testWidgets('FlightHudScreen exibe barra de Follow/Órbita com Iniciar e Parar', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late DroneController ctrl;
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('skyfly_hud_test_');
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmpDir);
+      await OfflineMapCacheManager.instance.ensureInitialized();
+      ctrl = DroneController();
+      await ctrl.setConnectionMode(DroneConnectionMode.simulator);
+      await ctrl.connect();
+    });
+    await tester.binding.setSurfaceSize(const Size(850, 390));
+    addTearDown(() async {
+      await tester.binding.setSurfaceSize(null);
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      await tester.runAsync(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+    });
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrl,
+        child: const MaterialApp(home: FlightHudScreen()),
+      ),
+    );
+    // Avança tempo suficiente para o simulador gerar corpos humanos
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(ctrl.detectedBodies, isNotEmpty);
+
+    // Trava o primeiro corpo em vermelho -> botão Iniciar aparece
+    ctrl.lockBodyById(ctrl.detectedBodies.first.id);
+    await tester.pump();
+    expect(find.text('Iniciar'), findsOneWidget);
+    expect(find.text('Órbita'), findsOneWidget);
+
+    // Toca em Iniciar -> alterna para Parar
+    await tester.tap(find.text('Iniciar'));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(ctrl.visualTrackingRunning, isTrue);
+    expect(find.text('Parar'), findsOneWidget);
+
+    // Toca em Parar -> retorna ao voo manual normal
+    await tester.tap(find.text('Parar'));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(ctrl.visualTrackingRunning, isFalse);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.runAsync(() async {
+      await ctrl.disconnect();
+    });
     ctrl.dispose();
   });
 }

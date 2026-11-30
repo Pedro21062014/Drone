@@ -13,8 +13,10 @@ import '../protocol/drone_protocol_adapter.dart';
 import '../protocol/l900_protocol_config.dart';
 import '../protocol/l900_udp_adapter.dart';
 import '../protocol/simulator_drone_adapter.dart';
+import 'offline_map_cache_manager.dart';
 import 'smart_battery_rth_manager.dart';
 import 'storage_manager.dart';
+import 'visual_body_tracker.dart';
 
 class DroneController extends ChangeNotifier {
   final SmartBatteryRTHManager _batteryManager = SmartBatteryRTHManager();
@@ -54,8 +56,20 @@ class DroneController extends ChangeNotifier {
   int _recordedFrameCount = 0;
   DateTime? _lastSavedClipFrameAt;
 
-  // Follow Me
+  // Follow Me / Detecção e Rastreamento Visual de Corpos
   bool _visualFollowActive = false;
+  final VisualBodyTracker _bodyTracker = VisualBodyTracker();
+  bool _bodyDetectionEnabled = true;
+  bool _visualTrackingRunning = false;
+  VisualTrackMode _visualTrackMode = VisualTrackMode.followStraight;
+  double _visualFollowDistanceMeters = 5.0;
+  double _visualOrbitDistanceMeters = 6.0;
+  double _visualOrbitSpeedMs = 3.0;
+  bool _visualOrbitClockwise = true;
+  VisualTrackGuidance _visualGuidance = const VisualTrackGuidance();
+  bool _isDetectingBodies = false;
+  DateTime? _lastBodyDetectAt;
+  Timer? _visualSimTimer;
 
   // Waypoints
   final List<WaypointItem> _waypoints = [];
@@ -107,6 +121,17 @@ class DroneController extends ChangeNotifier {
   bool get isRecordingActive => _isRecordingLocal || _telemetry.isRecording;
   int get activeRecordingSeconds => _activeRecordingSeconds;
   bool get visualFollowActive => _visualFollowActive;
+  bool get bodyDetectionEnabled => _bodyDetectionEnabled;
+  List<DetectedBody> get detectedBodies => _bodyTracker.tracks;
+  int? get lockedBodyId => _bodyTracker.lockedTargetId;
+  DetectedBody? get lockedBody => _bodyTracker.lockedTarget;
+  bool get visualTrackingRunning => _visualTrackingRunning;
+  VisualTrackMode get visualTrackMode => _visualTrackMode;
+  double get visualFollowDistanceMeters => _visualFollowDistanceMeters;
+  double get visualOrbitDistanceMeters => _visualOrbitDistanceMeters;
+  double get visualOrbitSpeedMs => _visualOrbitSpeedMs;
+  bool get visualOrbitClockwise => _visualOrbitClockwise;
+  VisualTrackGuidance get visualGuidance => _visualGuidance;
   List<WaypointItem> get waypoints => List.unmodifiable(_waypoints);
   int? get selectedWaypointIndex => _selectedWaypointIndex;
   List<FlightLogEntry> get flightLogs => List.unmodifiable(_flightLogs);
@@ -173,6 +198,7 @@ class DroneController extends ChangeNotifier {
   }
 
   Future<void> _initStorage() async {
+    unawaited(OfflineMapCacheManager.instance.ensureInitialized());
     _flightLogs = await _storage.loadFlightLogs();
     _flightRecords = await _storage.loadFlightRecords();
     _mediaItems = await _storage.loadMedia();
@@ -199,6 +225,11 @@ class DroneController extends ChangeNotifier {
     _connectionMode = mode;
     _latestVideoFrame = null;
     _diagnostics = const L900LinkDiagnostics();
+    _bodyTracker.resetAll();
+    _visualTrackingRunning = false;
+    _visualFollowActive = false;
+    _visualGuidance = const VisualTrackGuidance();
+    OfflineMapCacheManager.instance.setDroneWifiOfflineHint(false);
     _adapter = mode == DroneConnectionMode.simulator
         ? SimulatorDroneAdapter()
         : L900UdpAdapter();
@@ -211,6 +242,7 @@ class DroneController extends ChangeNotifier {
     await _eventSub?.cancel();
     await _diagSub?.cancel();
     _latestVideoFrame = null;
+    unawaited(OfflineMapCacheManager.instance.ensureInitialized());
 
     _telemetrySub = _adapter.telemetryStream.listen(_onTelemetry);
     _videoSub = _adapter.videoFrameStream.listen(_onVideoFrame);
@@ -235,8 +267,12 @@ class DroneController extends ChangeNotifier {
     final ok = await _adapter.connect();
     if (_disposed) return ok;
     if (ok) {
+      OfflineMapCacheManager.instance.setDroneWifiOfflineHint(
+        _connectionMode == DroneConnectionMode.wifiL900,
+      );
       _startControlLoop();
       _startFlightRecordSession();
+      _syncSimulatorBodyLoop();
     }
     _safeNotify();
     return ok;
@@ -246,6 +282,10 @@ class DroneController extends ChangeNotifier {
     _controlLoopTimer?.cancel();
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();
+    _visualSimTimer?.cancel();
+    _visualTrackingRunning = false;
+    _visualFollowActive = false;
+    OfflineMapCacheManager.instance.setDroneWifiOfflineHint(false);
     if (_isRecordingLocal) {
       await _finalizeRecording();
     }
@@ -274,7 +314,12 @@ class DroneController extends ChangeNotifier {
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();
     _recordingTimer?.cancel();
+    _visualSimTimer?.cancel();
     _autoRthCountdownSec = 0;
+    _visualTrackingRunning = false;
+    _visualFollowActive = false;
+    _visualGuidance = const VisualTrackGuidance();
+    OfflineMapCacheManager.instance.setDroneWifiOfflineHint(false);
 
     if (_isRecordingLocal) {
       await _finalizeRecording();
@@ -313,7 +358,56 @@ class DroneController extends ChangeNotifier {
         unawaited(file.writeAsBytes(frame).catchError((_) => file));
       }
     }
+    if (_bodyDetectionEnabled &&
+        _connectionMode == DroneConnectionMode.wifiL900) {
+      unawaited(_runLiveBodyDetection(frame));
+    }
     notifyListeners();
+  }
+
+  Future<void> _runLiveBodyDetection(Uint8List frame) async {
+    if (_isDetectingBodies || _disposed) return;
+    final now = DateTime.now();
+    if (_lastBodyDetectAt != null &&
+        now.difference(_lastBodyDetectAt!).inMilliseconds < 110) {
+      return;
+    }
+    _isDetectingBodies = true;
+    _lastBodyDetectAt = now;
+    try {
+      final boxes = await _bodyTracker.detectFromJpeg(frame);
+      if (_disposed || !_bodyDetectionEnabled) return;
+      _bodyTracker.updateDetections(boxes, DateTime.now());
+      _safeNotify();
+    } finally {
+      _isDetectingBodies = false;
+    }
+  }
+
+  void _stepSimulatorBodiesOnce() {
+    if (_disposed || !_bodyDetectionEnabled) return;
+    final now = DateTime.now();
+    final activeCmd =
+        _visualTrackingRunning ? _visualGuidance.command : _rawStickInput;
+    final raw = _bodyTracker.stepSimulatedBodies(
+      droneCmd: activeCmd,
+      now: now,
+    );
+    _bodyTracker.updateDetections(raw, now);
+    _safeNotify();
+  }
+
+  void _syncSimulatorBodyLoop() {
+    _visualSimTimer?.cancel();
+    if (_connectionMode != DroneConnectionMode.simulator ||
+        !_bodyDetectionEnabled) {
+      return;
+    }
+    _stepSimulatorBodiesOnce();
+    _visualSimTimer = Timer.periodic(
+      const Duration(milliseconds: 120),
+      (_) => _stepSimulatorBodiesOnce(),
+    );
   }
 
   void _startControlLoop() {
@@ -322,6 +416,36 @@ class DroneController extends ChangeNotifier {
       L900ProtocolConfig.controlLoopInterval, // 20 Hz
       (_) {
         final mult = _settings.speedMultiplier;
+        final pilotOverride = _rawStickInput.throttle.abs() > 0.14 ||
+            _rawStickInput.yaw.abs() > 0.14 ||
+            _rawStickInput.pitch.abs() > 0.14 ||
+            _rawStickInput.roll.abs() > 0.14;
+
+        if (_visualTrackingRunning && !pilotOverride) {
+          final targetDist = _visualTrackMode == VisualTrackMode.orbit
+              ? _visualOrbitDistanceMeters
+              : _visualFollowDistanceMeters;
+          final guidance = _bodyTracker.computeGuidance(
+            mode: _visualTrackMode,
+            targetDistanceMeters: targetDist,
+            orbitSpeedMs: _visualOrbitSpeedMs,
+            orbitClockwise: _visualOrbitClockwise,
+            now: DateTime.now(),
+          );
+          _visualGuidance = guidance;
+          final g = guidance.command;
+          final adjusted = ControlInput(
+            throttle: (g.throttle * mult).clamp(-1.0, 1.0),
+            yaw: (g.yaw * mult).clamp(-1.0, 1.0),
+            pitch: (g.pitch * mult + _settings.pitchTrim).clamp(-1.0, 1.0),
+            roll: (g.roll * mult + _settings.rollTrim).clamp(-1.0, 1.0),
+            headless: _telemetry.headlessMode,
+          );
+          _adapter.sendControl(adjusted);
+          _safeNotify();
+          return;
+        }
+
         final adjusted = ControlInput(
           throttle: _rawStickInput.throttle * mult,
           yaw: _rawStickInput.yaw * mult * _settings.yawExpo,
@@ -646,6 +770,121 @@ class DroneController extends ChangeNotifier {
 
   void toggleVisualFollow(bool active) {
     _visualFollowActive = active;
+    if (!active && _visualTrackingRunning) {
+      unawaited(stopVisualTracking());
+    }
+    notifyListeners();
+  }
+
+  void setBodyDetectionEnabled(bool enabled) {
+    _bodyDetectionEnabled = enabled;
+    if (!enabled) {
+      _visualSimTimer?.cancel();
+      if (_visualTrackingRunning) {
+        unawaited(stopVisualTracking());
+      }
+      _bodyTracker.resetAll();
+    } else {
+      _syncSimulatorBodyLoop();
+    }
+    notifyListeners();
+  }
+
+  DetectedBody? lockBodyAtNormalizedPoint(Offset normPos) {
+    final locked = _bodyTracker.lockTargetAtNormalizedPoint(normPos);
+    notifyListeners();
+    return locked;
+  }
+
+  void lockBodyById(int id) {
+    _bodyTracker.lockTargetById(id);
+    notifyListeners();
+  }
+
+  void unlockBody() {
+    _bodyTracker.unlockTarget();
+    if (_visualTrackingRunning) {
+      unawaited(stopVisualTracking());
+    } else {
+      notifyListeners();
+    }
+  }
+
+  void setVisualTrackMode(VisualTrackMode mode) {
+    _visualTrackMode = mode;
+    notifyListeners();
+  }
+
+  void setVisualFollowDistance(double meters) {
+    _visualFollowDistanceMeters = meters.clamp(2.0, 15.0);
+    notifyListeners();
+  }
+
+  void setVisualOrbitDistance(double meters) {
+    _visualOrbitDistanceMeters = meters.clamp(3.0, 15.0);
+    notifyListeners();
+  }
+
+  void setVisualOrbitSpeed(double ms) {
+    _visualOrbitSpeedMs = ms.clamp(1.5, 6.0);
+    notifyListeners();
+  }
+
+  void setVisualOrbitClockwise(bool cw) {
+    _visualOrbitClockwise = cw;
+    notifyListeners();
+  }
+
+  Future<bool> startVisualTracking() async {
+    final target = _bodyTracker.lockedTarget;
+    if (target == null) {
+      // Em Órbita sem alvo visual selecionado, permite órbita GPS se o drone estiver armado com GPS
+      if (_visualTrackMode == VisualTrackMode.orbit &&
+          _telemetry.gpsModeEnabled &&
+          _telemetry.satellites >= 7) {
+        await startOrbit(OrbitConfig(
+          centerLat: _telemetry.latitude,
+          centerLng: _telemetry.longitude,
+          radiusMeters: _visualOrbitDistanceMeters,
+          speedMs: _visualOrbitSpeedMs,
+          clockwise: _visualOrbitClockwise,
+        ));
+        _visualTrackingRunning = true;
+        _visualFollowActive = true;
+        _visualGuidance = VisualTrackGuidance(
+          targetVisible: false,
+          statusLabel:
+              'Órbita GPS ${_visualOrbitDistanceMeters.round()}m ativa',
+        );
+        notifyListeners();
+        return true;
+      }
+      return false;
+    }
+
+    _visualTrackingRunning = true;
+    _visualFollowActive = true;
+    _visualGuidance = _bodyTracker.computeGuidance(
+      mode: _visualTrackMode,
+      targetDistanceMeters: _visualTrackMode == VisualTrackMode.orbit
+          ? _visualOrbitDistanceMeters
+          : _visualFollowDistanceMeters,
+      orbitSpeedMs: _visualOrbitSpeedMs,
+      orbitClockwise: _visualOrbitClockwise,
+      now: DateTime.now(),
+    );
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> stopVisualTracking() async {
+    _visualTrackingRunning = false;
+    _visualFollowActive = false;
+    _visualGuidance = const VisualTrackGuidance();
+    _rawStickInput = const ControlInput();
+    _adapter.sendControl(const ControlInput());
+    await _adapter.stopFollowMe();
+    await _adapter.stopOrbit();
     notifyListeners();
   }
 
@@ -839,6 +1078,7 @@ class DroneController extends ChangeNotifier {
     _followMeTimer?.cancel();
     _recordingTimer?.cancel();
     _flightSampleTimer?.cancel();
+    _visualSimTimer?.cancel();
     _telemetrySub?.cancel();
     _videoSub?.cancel();
     _eventSub?.cancel();

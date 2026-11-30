@@ -124,7 +124,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             clipBehavior: Clip.antiAlias,
             child: FlutterMap(
-              options: MapOptions(initialCenter: lastPos, initialZoom: 16.5),
+              options: MapOptions(
+                initialCenter: lastPos,
+                initialZoom: 16.5,
+                minZoom: 3,
+                maxZoom: 19,
+                backgroundColor: const Color(0xFF141922),
+              ),
               children: [
                 TileLayer(
                   urlTemplate: _satellite

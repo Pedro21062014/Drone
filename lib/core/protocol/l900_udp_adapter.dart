@@ -196,6 +196,9 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   bool _hasAppliedFhTelemetry = false;
   bool _prevGpsModeEnabled = false;
   bool _prevGpsLocationOk = false;
+  bool? _gpsModeCandidate;
+  int _gpsModeStreak = 0;
+  DateTime? _connectedAt;
   int _prevLowVoltageLevel = 0;
   bool _prevArmed = false;
   int _prevFlagBit1 = 0;
@@ -298,6 +301,9 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _hasAppliedFhTelemetry = false;
       _prevGpsModeEnabled = false;
       _prevGpsLocationOk = false;
+      _gpsModeCandidate = null;
+      _gpsModeStreak = 0;
+      _connectedAt = DateTime.now();
       _prevLowVoltageLevel = 0;
       _prevArmed = false;
       _prevFlagBit1 = 0;
@@ -874,12 +880,32 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     final nextBatt = p.batteryPercent ?? _telemetry.batteryPercent;
     final nextVolt = p.batteryVoltage ?? _telemetry.batteryVoltage;
     final nextSats = p.satellites ?? _telemetry.satellites;
-    final nextGpsMode = p.gpsModeEnabled ?? _telemetry.gpsModeEnabled;
+    // Filtro anti-oscilação (3 pacotes consecutivos concordantes) para GPS vs Indoor
+    bool nextGpsMode = _telemetry.gpsModeEnabled;
+    bool stableGpsModeChanged = false;
+    if (p.gpsModeEnabled != null) {
+      if (_gpsModeCandidate == p.gpsModeEnabled) {
+        _gpsModeStreak++;
+      } else {
+        _gpsModeCandidate = p.gpsModeEnabled;
+        _gpsModeStreak = 1;
+      }
+      if (_gpsModeStreak >= 3) {
+        if (nextGpsMode != p.gpsModeEnabled!) {
+          nextGpsMode = p.gpsModeEnabled!;
+          stableGpsModeChanged = true;
+        }
+      }
+    }
     final nextGpsLocOk = p.gpsLocationOk ?? _telemetry.gpsLocationOk;
     final nextLowVtg = p.lowVoltageLevel ?? _telemetry.lowVoltageLevel;
     final nextFlagBit0 = p.planeFlagBit0 ?? _telemetry.planeFlagBit0;
     final nextFlagBit1 = p.planeFlagBit1 ?? _telemetry.planeFlagBit1;
-    final nextModeLabel = p.flightModeLabel ?? _telemetry.flightModeLabel;
+    final nextModeLabel = p.flightModeLabel != null
+        ? (stableGpsModeChanged || p.flightModeLabel != 'Indoor' && p.flightModeLabel != 'GPS'
+            ? p.flightModeLabel!
+            : (nextGpsMode ? 'GPS' : 'Indoor'))
+        : _telemetry.flightModeLabel;
     final nextArmed = p.isMotorsArmed ??
         (nextAlt >= 0.4 ? true : _telemetry.isMotorsArmed);
 
@@ -959,20 +985,24 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     }
 
     // Detecta transições reais de GPS ON/OFF, GPS Lock, Bateria Baixa e Estado de Voo
+    final inStartupWindow = _connectedAt != null &&
+        DateTime.now().difference(_connectedAt!).inMilliseconds < 1500;
     if (p.planeFlagBit1 != null || p.gpsModeEnabled != null || p.lowVoltageLevel != null) {
       if (_hasAppliedFhTelemetry) {
-        if (p.gpsModeEnabled != null && p.gpsModeEnabled != _prevGpsModeEnabled) {
+        if (stableGpsModeChanged &&
+            nextGpsMode != _prevGpsModeEnabled &&
+            !inStartupWindow) {
           _emitEvent(
             DroneEventMessage(
-              code: p.gpsModeEnabled! ? 'gps_mode_on' : 'gps_mode_off',
-              title: p.gpsModeEnabled!
+              code: nextGpsMode ? 'gps_mode_on' : 'gps_mode_off',
+              title: nextGpsMode
                   ? 'Modo GPS ativado!'
                   : 'GPS desativado — Modo Indoor (Óptico)',
-              severity: p.gpsModeEnabled!
+              severity: nextGpsMode
                   ? DroneEventSeverity.success
                   : DroneEventSeverity.warning,
             ),
-            cooldown: const Duration(milliseconds: 900),
+            cooldown: const Duration(milliseconds: 1200),
           );
         }
         if (p.gpsLocationOk != null && p.gpsLocationOk != _prevGpsLocationOk) {
@@ -2154,7 +2184,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       L900ProtocolConfig.funcDataInitGps,
       rxId: _rxIdBytes,
     );
-    final hyMode = L900ProtocolConfig.buildHyModePacket(modeR: 1);
+    final hyMode = L900ProtocolConfig.buildHyModePacket(modeR: 0);
     final hyCtrl = L900ProtocolConfig.buildHyControlPacket();
 
     for (int i = 0; i < 3; i++) {
@@ -2571,6 +2601,9 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> setGpsMode(bool enabled) async {
+    _gpsModeCandidate = enabled;
+    _gpsModeStreak = 3;
+    _prevGpsModeEnabled = enabled;
     _pulseHyFlags(flag1Mask: 0x04);
     _sendCtpFlightControlHex(
       L900ProtocolConfig.buildHyControlPacket(flag1: 0x04),

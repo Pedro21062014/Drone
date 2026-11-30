@@ -26,6 +26,22 @@ class TileCoordKey {
   int get hashCode => Object.hash(z, x, y);
 }
 
+class CachedTileLookupResult {
+  final Uint8List bytes;
+  final int dz;
+  final int subX;
+  final int subY;
+
+  const CachedTileLookupResult({
+    required this.bytes,
+    this.dz = 0,
+    this.subX = 0,
+    this.subY = 0,
+  });
+
+  bool get isExact => dz == 0;
+}
+
 class OfflineMapRegion {
   final String id;
   final String name;
@@ -125,10 +141,32 @@ class OfflineMapCacheManager extends ChangeNotifier {
   OfflineTileDownloadProgress _progress = const OfflineTileDownloadProgress();
   bool _initialized = false;
   bool _cancelRequested = false;
+  bool _droneWifiOfflineHint = false;
+  DateTime? _lastNetworkErrorAt;
   Directory? _overrideRootDir;
 
   List<OfflineMapRegion> get regions => List.unmodifiable(_regions);
   OfflineTileDownloadProgress get progress => _progress;
+
+  bool get shouldPreferCacheOverNetwork =>
+      _droneWifiOfflineHint ||
+      (_lastNetworkErrorAt != null &&
+          DateTime.now().difference(_lastNetworkErrorAt!).inSeconds < 20);
+
+  void setDroneWifiOfflineHint(bool active) {
+    _droneWifiOfflineHint = active;
+    if (!active) {
+      _lastNetworkErrorAt = null;
+    }
+  }
+
+  void reportNetworkFailure() {
+    _lastNetworkErrorAt = DateTime.now();
+  }
+
+  void reportNetworkSuccess() {
+    _lastNetworkErrorAt = null;
+  }
 
   /// Permite configurar diretório customizado (útil em testes unitários).
   void setOverrideRootDirForTest(Directory? dir) {
@@ -260,6 +298,65 @@ class OfflineMapCacheManager extends ChangeNotifier {
     final root = await _rootDir();
     if (root == null) return null;
     return File('${root.path}/$layerKey/$z/$x/$y.tile');
+  }
+
+  /// Procura primeiro o tile exato em disco; se não existir, procura em níveis
+  /// de zoom pais em cache (até 4 níveis acima) ou na camada alternativa,
+  /// permitindo zoom contínuo mesmo completamente sem internet.
+  Future<CachedTileLookupResult?> lookupCachedTileOrParent(
+    String layerKey,
+    int z,
+    int x,
+    int y, {
+    bool allowExact = true,
+    bool allowParent = true,
+    bool allowCrossLayer = true,
+  }) async {
+    final root = await _rootDir();
+    if (root == null) return null;
+
+    final layersToCheck = <String>[
+      layerKey,
+      if (allowCrossLayer)
+        (layerKey == streetLayerKey ? satelliteLayerKey : streetLayerKey),
+    ];
+
+    if (allowExact) {
+      for (final layer in layersToCheck) {
+        final f = File('${root.path}/$layer/$z/$x/$y.tile');
+        if (await f.exists()) {
+          final bytes = await f.readAsBytes();
+          if (bytes.length > 64) {
+            return CachedTileLookupResult(bytes: bytes);
+          }
+        }
+      }
+    }
+
+    if (allowParent) {
+      for (final layer in layersToCheck) {
+        for (int dz = 1; dz <= 4; dz++) {
+          final pz = z - dz;
+          if (pz < 1) break;
+          final px = x >> dz;
+          final py = y >> dz;
+          final f = File('${root.path}/$layer/$pz/$px/$py.tile');
+          if (await f.exists()) {
+            final bytes = await f.readAsBytes();
+            if (bytes.length > 64) {
+              final mask = (1 << dz) - 1;
+              return CachedTileLookupResult(
+                bytes: bytes,
+                dz: dz,
+                subX: x & mask,
+                subY: y & mask,
+              );
+            }
+          }
+        }
+      }
+    }
+    return null;
   }
 
   // ==================== DOWNLOAD MULTI-ZOOM & DELEÇÃO ====================
@@ -535,28 +632,128 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
     );
   }
 
+  static Uint8List? _cachedPlaceholderPng;
+
+  Future<ui.Codec> _decodeCroppedParent(
+    CachedTileLookupResult hit,
+    ImageDecoderCallback decode,
+  ) async {
+    if (hit.isExact) {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(hit.bytes);
+      return await decode(buffer);
+    }
+    final parentCodec = await ui.instantiateImageCodec(hit.bytes);
+    final frameInfo = await parentCodec.getNextFrame();
+    final parentImg = frameInfo.image;
+    final subCount = 1 << hit.dz;
+    final srcW = parentImg.width / subCount;
+    final srcH = parentImg.height / subCount;
+    final srcRect = ui.Rect.fromLTWH(
+      hit.subX * srcW,
+      hit.subY * srcH,
+      srcW,
+      srcH,
+    );
+    const outSize = 256.0;
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    canvas.drawImageRect(
+      parentImg,
+      srcRect,
+      const ui.Rect.fromLTWH(0, 0, outSize, outSize),
+      ui.Paint()..filterQuality = ui.FilterQuality.medium,
+    );
+    final picture = recorder.endRecording();
+    final outImg = await picture.toImage(outSize.toInt(), outSize.toInt());
+    final byteData = await outImg.toByteData(format: ui.ImageByteFormat.png);
+    parentImg.dispose();
+    outImg.dispose();
+    parentCodec.dispose();
+    if (byteData == null) {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(hit.bytes);
+      return await decode(buffer);
+    }
+    final buffer =
+        await ui.ImmutableBuffer.fromUint8List(byteData.buffer.asUint8List());
+    return await decode(buffer);
+  }
+
+  Future<ui.Codec> _offlinePlaceholderCodec(ImageDecoderCallback decode) async {
+    if (_cachedPlaceholderPng == null) {
+      const s = 256;
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      canvas.drawRect(
+        const ui.Rect.fromLTWH(0, 0, s * 1.0, s * 1.0),
+        ui.Paint()..color = const ui.Color(0xFF141922),
+      );
+      final gridPaint = ui.Paint()
+        ..color = const ui.Color(0xFF1E2633)
+        ..strokeWidth = 1.0;
+      for (int i = 0; i <= s; i += 64) {
+        canvas.drawLine(ui.Offset(i.toDouble(), 0), ui.Offset(i.toDouble(), s * 1.0), gridPaint);
+        canvas.drawLine(ui.Offset(0, i.toDouble()), ui.Offset(s * 1.0, i.toDouble()), gridPaint);
+      }
+      final pic = recorder.endRecording();
+      final img = await pic.toImage(s, s);
+      final bd = await img.toByteData(format: ui.ImageByteFormat.png);
+      img.dispose();
+      _cachedPlaceholderPng = bd?.buffer.asUint8List();
+    }
+    final bytes = _cachedPlaceholderPng;
+    if (bytes == null) {
+      throw StateError('Tile offline indisponível');
+    }
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    return await decode(buffer);
+  }
+
   Future<ui.Codec> _loadAsync(
     _CachedTileImageProvider key,
     ImageDecoderCallback decode,
   ) async {
-    final cacheFile = await OfflineMapCacheManager.instance
-        .tileFileFor(key.layerKey, key.z, key.x, key.y);
+    final mgr = OfflineMapCacheManager.instance;
+    final cacheFile = await mgr.tileFileFor(key.layerKey, key.z, key.x, key.y);
 
     // 1. Offline-first: lê direto do cache em disco quando existe (zero internet!)
     if (cacheFile != null && await cacheFile.exists()) {
       final bytes = await cacheFile.readAsBytes();
       if (bytes.length > 64) {
         final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-        return decode(buffer);
+        return await decode(buffer);
       }
     }
 
-    // 2. Fallback online quando não conectado ao Wi-Fi isolado do drone
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+    // 2. Se estamos conectados no Wi-Fi isolado do drone ou sem internet recente,
+    // prioriza imediatamente o tile pai / camada alternativa em disco sem travar na rede!
+    if (mgr.shouldPreferCacheOverNetwork) {
+      final cachedHit = await mgr.lookupCachedTileOrParent(
+        key.layerKey,
+        key.z,
+        key.x,
+        key.y,
+        allowExact: true,
+        allowParent: true,
+        allowCrossLayer: true,
+      );
+      if (cachedHit != null) {
+        return await _decodeCroppedParent(cachedHit, decode);
+      }
+    }
+
+    // 3. Fallback online rápido (timeout curto se estiver no Wi-Fi isolado)
+    final client = HttpClient()
+      ..connectionTimeout = Duration(
+        milliseconds: mgr.shouldPreferCacheOverNetwork ? 1200 : 3000,
+      );
     try {
       final req = await client.getUrl(Uri.parse(key.url));
-      req.headers.set(HttpHeaders.userAgentHeader, 'com.skyfly.l900/1.0.17');
-      final res = await req.close().timeout(const Duration(seconds: 6));
+      req.headers.set(HttpHeaders.userAgentHeader, 'com.skyfly.l900/1.0.18');
+      final res = await req.close().timeout(
+            Duration(
+              milliseconds: mgr.shouldPreferCacheOverNetwork ? 1600 : 4500,
+            ),
+          );
       if (res.statusCode != HttpStatus.ok) {
         await res.drain<void>();
         throw HttpException('Tile HTTP ${res.statusCode}', uri: Uri.parse(key.url));
@@ -565,6 +762,7 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
       if (bytes.length <= 64) {
         throw StateError('Tile vazio');
       }
+      mgr.reportNetworkSuccess();
       if (cacheFile != null) {
         unawaited(
           cacheFile.parent
@@ -575,6 +773,22 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
       }
       final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       return await decode(buffer);
+    } catch (_) {
+      mgr.reportNetworkFailure();
+      // 4. Fallback pós-falha de rede: usa zoom pai ou placeholder limpo sem travar mapa
+      final fallbackHit = await mgr.lookupCachedTileOrParent(
+        key.layerKey,
+        key.z,
+        key.x,
+        key.y,
+        allowExact: true,
+        allowParent: true,
+        allowCrossLayer: true,
+      );
+      if (fallbackHit != null) {
+        return await _decodeCroppedParent(fallbackHit, decode);
+      }
+      return await _offlinePlaceholderCodec(decode);
     } finally {
       client.close(force: true);
     }

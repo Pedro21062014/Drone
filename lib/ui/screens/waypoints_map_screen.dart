@@ -18,6 +18,7 @@ class WaypointsMapScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    OfflineMapCacheManager.instance.ensureInitialized();
     final ctrl = context.watch<DroneController>();
     final t = ctrl.telemetry;
     final wps = ctrl.waypoints;
@@ -35,7 +36,10 @@ class WaypointsMapScreen extends StatelessWidget {
           FlutterMap(
             options: MapOptions(
               initialCenter: dronePos,
-              initialZoom: 17.0,
+              initialZoom: 16.5,
+              minZoom: 3,
+              maxZoom: 19,
+              backgroundColor: const Color(0xFF141922),
               onTap: (_, latLng) => ctrl.addWaypoint(latLng),
             ),
             children: [

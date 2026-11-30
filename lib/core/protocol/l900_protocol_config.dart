@@ -1124,6 +1124,7 @@ class L900TelemetryParser {
       // Modo GPS vs Indoor:
       // `planeFlagBit1 == 8` -> 'Indoor' (GPS desligado no controle/app)
       // `planeFlagBit1 == 1/4/5/6/7` -> GPS ativo
+      // Nota: `flagBit1 == 0` mantém o estado atual sem oscilar por contagem de satélites.
       bool? gpsModeEnabled;
       if (flagBit1 == 8) {
         gpsModeEnabled = false;
@@ -1133,8 +1134,6 @@ class L900TelemetryParser {
           flagBit1 == 6 ||
           flagBit1 == 7) {
         gpsModeEnabled = true;
-      } else if (flagBit1 == 0) {
-        gpsModeEnabled = gpsLocationOk || sats >= 7;
       }
 
       final modeLabel = switch (flagBit1) {
@@ -1598,9 +1597,8 @@ class L900TelemetryParser {
     final gpsQ = L900ProtocolConfig.packMsbBits([0, S6[1], S6[2], S6[3], S6[4], S6[5], S6[6], S6[7]]);
     final gpsMode = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S7[7], S6[0]]);
 
-    final bool? gpsModeEnabled = gpsMode == 1
-        ? true
-        : (gpsMode == 2 ? false : (gpsFine || sats >= 7 ? true : null));
+    final bool? gpsModeEnabled =
+        gpsMode == 1 ? true : (gpsMode == 2 ? false : null);
     final modeLabel = switch (flyMode) {
       1 => 'RTH',
       2 => 'Follow',
@@ -1671,9 +1669,8 @@ class L900TelemetryParser {
     final gpsQ = L900ProtocolConfig.packMsbBits([0, S10[6], S10[7], S9[0], S9[1], S9[2], S9[3], S9[4]]);
     final gpsMode = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S10[4], S10[5]]);
 
-    final bool? gpsModeEnabled = gpsMode == 1
-        ? true
-        : (gpsMode == 2 ? false : (gpsFine || sats >= 7 ? true : null));
+    final bool? gpsModeEnabled =
+        gpsMode == 1 ? true : (gpsMode == 2 ? false : null);
     final modeLabel = switch (flyMode) {
       1 => 'RTH',
       2 => 'Follow',

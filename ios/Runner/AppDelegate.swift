@@ -4,10 +4,12 @@ import CoreVideo
 import Flutter
 import UIKit
 import VideoToolbox
+import Vision
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let decoderQueue = DispatchQueue(label: "com.skyfly.l900.video_decoder")
+  private let visionQueue = DispatchQueue(label: "com.skyfly.l900.body_tracker")
   private let videoDecoder = IosAnnexBDecoder()
 
   override func application(
@@ -24,6 +26,31 @@ import VideoToolbox
       name: "com.skyfly.l900/video_decoder",
       binaryMessenger: engineBridge.applicationRegistrar.messenger()
     )
+
+    let bodyChannel = FlutterMethodChannel(
+      name: "com.skyfly.l900/body_tracker",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+
+    bodyChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result([])
+        return
+      }
+      if call.method == "detectBodies",
+         let args = call.arguments as? [String: Any],
+         let typedData = args["data"] as? FlutterStandardTypedData {
+        let imgData = typedData.data
+        self.visionQueue.async {
+          let boxes = Self.detectHumanBodies(in: imgData)
+          DispatchQueue.main.async {
+            result(boxes)
+          }
+        }
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
 
     videoChannel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else {
@@ -60,6 +87,79 @@ import VideoToolbox
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private static func detectHumanBodies(in jpegData: Data) -> [[String: Double]] {
+    guard let image = UIImage(data: jpegData),
+          let cgImage = image.cgImage else {
+      return []
+    }
+    let rectRequest = VNDetectHumanRectanglesRequest()
+    if #available(iOS 15.0, *) {
+      rectRequest.upperBodyOnly = false
+    }
+    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    var out: [[String: Double]] = []
+    do {
+      try handler.perform([rectRequest])
+      if let obs = rectRequest.results {
+        for item in obs {
+          let bb = item.boundingBox
+          let topY = max(0.0, min(0.96, 1.0 - (bb.origin.y + bb.size.height)))
+          let leftX = max(0.0, min(0.96, bb.origin.x))
+          let w = max(0.04, min(1.0 - leftX, bb.size.width))
+          let h = max(0.06, min(1.0 - topY, bb.size.height))
+          out.append([
+            "x": leftX,
+            "y": topY,
+            "w": w,
+            "h": h,
+            "confidence": Double(item.confidence),
+          ])
+        }
+      }
+      if out.isEmpty, #available(iOS 14.0, *) {
+        let poseRequest = VNDetectHumanBodyPoseRequest()
+        try handler.perform([poseRequest])
+        if let poses = poseRequest.results {
+          for pose in poses {
+            let pts = try pose.recognizedPoints(.all)
+            let valid = pts.values.filter { $0.confidence >= 0.35 }
+            guard valid.count >= 4 else { continue }
+            var minX = 1.0
+            var maxX = 0.0
+            var minY = 1.0
+            var maxY = 0.0
+            var confSum = 0.0
+            for pt in valid {
+              let x = max(0.0, min(1.0, pt.location.x))
+              let yTop = max(0.0, min(1.0, 1.0 - pt.location.y))
+              if x < minX { minX = x }
+              if x > maxX { maxX = x }
+              if yTop < minY { minY = yTop }
+              if yTop > maxY { maxY = yTop }
+              confSum += Double(pt.confidence)
+            }
+            let rw = max(0.06, maxX - minX)
+            let rh = max(0.10, maxY - minY)
+            let leftX = max(0.0, minX - rw * 0.22)
+            let topY = max(0.0, minY - rh * 0.16)
+            let rightX = min(1.0, maxX + rw * 0.22)
+            let botY = min(1.0, maxY + rh * 0.10)
+            out.append([
+              "x": leftX,
+              "y": topY,
+              "w": max(0.05, rightX - leftX),
+              "h": max(0.08, botY - topY),
+              "confidence": confSum / Double(valid.count),
+            ])
+          }
+        }
+      }
+    } catch {
+      return []
+    }
+    return out
   }
 }
 

@@ -1,7 +1,12 @@
 package com.skyfly.l900.skyfly_l900
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.YuvImage
 import android.media.Image
@@ -16,6 +21,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -24,10 +35,13 @@ import java.net.Inet4Address
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : FlutterActivity() {
     private val wifiChannelName = "com.skyfly.l900/wifi"
     private val videoChannelName = "com.skyfly.l900/video_decoder"
+    private val bodyChannelName = "com.skyfly.l900/body_tracker"
 
     private var boundNetwork: Network? = null
     private val trackedWifiNetworks: MutableSet<Network> =
@@ -36,7 +50,22 @@ class MainActivity : FlutterActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val videoExecutor = Executors.newSingleThreadExecutor()
+    private val visionExecutor = Executors.newSingleThreadExecutor()
     private val annexBDecoder = AndroidAnnexBDecoder()
+
+    private val primaryPoseDetector: PoseDetector by lazy {
+        val opts = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+            .build()
+        PoseDetection.getClient(opts)
+    }
+
+    private val secondaryPoseDetector: PoseDetector by lazy {
+        val opts = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
+            .build()
+        PoseDetection.getClient(opts)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,6 +76,14 @@ class MainActivity : FlutterActivity() {
         unregisterWifiTracker()
         videoExecutor.execute { annexBDecoder.reset() }
         videoExecutor.shutdown()
+        visionExecutor.execute {
+            try {
+                primaryPoseDetector.close()
+                secondaryPoseDetector.close()
+            } catch (_: Throwable) {
+            }
+        }
+        visionExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -94,6 +131,123 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, bodyChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "detectBodies" -> {
+                        val bytes = call.argument<ByteArray>("data")
+                        if (bytes == null || bytes.isEmpty()) {
+                            result.success(emptyList<Map<String, Double>>())
+                            return@setMethodCallHandler
+                        }
+                        visionExecutor.execute {
+                            val boxes = try {
+                                detectHumanBodies(bytes)
+                            } catch (_: Throwable) {
+                                emptyList()
+                            }
+                            mainHandler.post { result.success(boxes) }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun detectHumanBodies(jpegBytes: ByteArray): List<Map<String, Double>> {
+        val rawBmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return emptyList()
+        val maxDim = max(rawBmp.width, rawBmp.height)
+        val bmp = if (maxDim > 640) {
+            val scale = 640f / maxDim
+            val w = max(64, (rawBmp.width * scale).toInt())
+            val h = max(64, (rawBmp.height * scale).toInt())
+            Bitmap.createScaledBitmap(rawBmp, w, h, true).also {
+                if (it !== rawBmp) rawBmp.recycle()
+            }
+        } else {
+            rawBmp
+        }
+
+        try {
+            val w = bmp.width.toDouble()
+            val h = bmp.height.toDouble()
+            if (w <= 0 || h <= 0) return emptyList()
+
+            val results = mutableListOf<Map<String, Double>>()
+            val pose1 = Tasks.await(primaryPoseDetector.process(InputImage.fromBitmap(bmp, 0)))
+            val box1 = extractPoseBox(pose1, w, h)
+            if (box1 != null) {
+                results.add(box1)
+
+                // Segundo passe mascarando a 1ª pessoa para identificar múltiplas pessoas em cena
+                val masked = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                if (masked != null) {
+                    val canvas = Canvas(masked)
+                    val paint = Paint().apply { color = Color.BLACK }
+                    val leftPx = ((box1["x"] ?: 0.0) * w).toFloat()
+                    val topPx = ((box1["y"] ?: 0.0) * h).toFloat()
+                    val rightPx = (((box1["x"] ?: 0.0) + (box1["w"] ?: 0.0)) * w).toFloat()
+                    val bottomPx = (((box1["y"] ?: 0.0) + (box1["h"] ?: 0.0)) * h).toFloat()
+                    canvas.drawRect(leftPx, topPx, rightPx, bottomPx, paint)
+                    try {
+                        val pose2 = Tasks.await(secondaryPoseDetector.process(InputImage.fromBitmap(masked, 0)))
+                        val box2 = extractPoseBox(pose2, w, h)
+                        if (box2 != null) {
+                            results.add(box2)
+                        }
+                    } finally {
+                        masked.recycle()
+                    }
+                }
+            }
+            return results
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun extractPoseBox(pose: Pose, imgW: Double, imgH: Double): Map<String, Double>? {
+        val visible = pose.allPoseLandmarks.filter { it.inFrameLikelihood >= 0.45f }
+        if (visible.size < 4) return null
+
+        var minX = Double.MAX_VALUE
+        var minY = Double.MAX_VALUE
+        var maxX = 0.0
+        var maxY = 0.0
+        var confSum = 0.0
+
+        for (lm in visible) {
+            val lx = lm.position.x.toDouble().coerceIn(0.0, imgW)
+            val ly = lm.position.y.toDouble().coerceIn(0.0, imgH)
+            if (lx < minX) minX = lx
+            if (ly < minY) minY = ly
+            if (lx > maxX) maxX = lx
+            if (ly > maxY) maxY = ly
+            confSum += lm.inFrameLikelihood.toDouble()
+        }
+
+        val rawW = (maxX - minX).coerceAtLeast(imgW * 0.06)
+        val rawH = (maxY - minY).coerceAtLeast(imgH * 0.10)
+        // Margem anatômica para cabeça e ombros
+        val padX = rawW * 0.22
+        val padTop = rawH * 0.16
+        val padBot = rawH * 0.10
+
+        val nx = ((minX - padX) / imgW).coerceIn(0.0, 0.96)
+        val ny = ((minY - padTop) / imgH).coerceIn(0.0, 0.96)
+        val nRight = ((maxX + padX) / imgW).coerceIn(nx + 0.04, 1.0)
+        val nBottom = ((maxY + padBot) / imgH).coerceIn(ny + 0.06, 1.0)
+        val nw = (nRight - nx).coerceIn(0.04, 1.0)
+        val nh = (nBottom - ny).coerceIn(0.06, 1.0)
+
+        return mapOf(
+            "x" to nx,
+            "y" to ny,
+            "w" to nw,
+            "h" to nh,
+            "confidence" to (confSum / visible.size).coerceIn(0.0, 1.0),
+        )
     }
 
     private fun registerWifiTracker() {

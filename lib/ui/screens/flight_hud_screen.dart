@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../core/managers/drone_controller.dart';
 import '../../core/managers/smart_battery_rth_manager.dart';
+import '../../core/managers/visual_body_tracker.dart';
 import '../../core/models/drone_telemetry.dart';
 import '../../core/models/flight_settings.dart';
 import '../../core/theme/dji_theme.dart';
@@ -138,6 +139,29 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             liveFrame: ctrl.latestVideoFrame,
             isSimulated: ctrl.connectionMode == DroneConnectionMode.simulator,
             visualFollowActive: ctrl.visualFollowActive,
+            bodyDetectionEnabled: ctrl.bodyDetectionEnabled,
+            detectedBodies: ctrl.detectedBodies,
+            lockedBodyId: ctrl.lockedBodyId,
+            visualTrackingRunning: ctrl.visualTrackingRunning,
+            isBraking: ctrl.visualGuidance.isBraking,
+            onLongPressLockBody: (norm) {
+              final hit = ctrl.lockBodyAtNormalizedPoint(norm);
+              if (hit != null && mounted) {
+                ScaffoldMessenger.of(context)
+                  ..clearSnackBars()
+                  ..showSnackBar(
+                    SnackBar(
+                      duration: const Duration(milliseconds: 1400),
+                      backgroundColor: const Color(0xEB221014),
+                      content: Text(
+                        'Alvo #${hit.id} travado em vermelho! Escolha Follow ou Órbita e toque em Iniciar.',
+                        style:
+                            const TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                    ),
+                  );
+              }
+            },
             cameraStatusText: ctrl.diagnostics.cameraStatusText,
             videoPacketsReceived: ctrl.diagnostics.videoPacketsReceived,
             onRetryCamera: () => ctrl.reconnect(),
@@ -253,81 +277,98 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         child: Text('|',
                             style: TextStyle(color: Colors.white38, fontSize: 13)),
                       ),
-                      Text(
-                        _statusLabel(t),
-                        style: TextStyle(
-                          color: t.flightState == DroneFlightState.rthActive
-                              ? DjiTheme.djiYellow
-                              : Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          shadows: _hudShadow,
-                        ),
-                      ),
-                      if (t.imuFailed ||
-                          t.magFailed ||
-                          t.baroFailed ||
-                          t.gpsFailed ||
-                          t.magCalibrationNeeded) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: (t.imuFailed || t.magFailed || t.gpsFailed)
-                                ? DjiTheme.djiRed.withAlpha(200)
-                                : DjiTheme.djiYellow.withAlpha(210),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            t.imuFailed
-                                ? 'IMU!'
-                                : (t.magFailed
-                                    ? 'MAG!'
-                                    : (t.gpsFailed
-                                        ? 'GPS!'
-                                        : (t.baroFailed ? 'BARO!' : 'CAL MAG'))),
-                            style: TextStyle(
-                              color: (t.imuFailed || t.magFailed || t.gpsFailed)
-                                  ? Colors.white
-                                  : Colors.black,
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ),
-                      ],
-                      if (ctrl.isRecordingFlightRecord) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 5, vertical: 1.5),
-                          decoration: BoxDecoration(
-                            color: Colors.black45,
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                                color: DjiTheme.djiGreen.withAlpha(160)),
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.fiber_manual_record,
-                                  color: DjiTheme.djiGreen, size: 8),
-                              SizedBox(width: 3),
-                              Text(
-                                'LOG',
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _statusLabel(t),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  color: DjiTheme.djiGreen,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.bold,
+                                  color: t.flightState ==
+                                          DroneFlightState.rthActive
+                                      ? DjiTheme.djiYellow
+                                      : Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                  shadows: _hudShadow,
+                                ),
+                              ),
+                            ),
+                            if (t.imuFailed ||
+                                t.magFailed ||
+                                t.baroFailed ||
+                                t.gpsFailed ||
+                                t.magCalibrationNeeded) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: (t.imuFailed ||
+                                          t.magFailed ||
+                                          t.gpsFailed)
+                                      ? DjiTheme.djiRed.withAlpha(200)
+                                      : DjiTheme.djiYellow.withAlpha(210),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  t.imuFailed
+                                      ? 'IMU!'
+                                      : (t.magFailed
+                                          ? 'MAG!'
+                                          : (t.gpsFailed
+                                              ? 'GPS!'
+                                              : (t.baroFailed
+                                                  ? 'BARO!'
+                                                  : 'CAL MAG'))),
+                                  style: TextStyle(
+                                    color: (t.imuFailed ||
+                                            t.magFailed ||
+                                            t.gpsFailed)
+                                        ? Colors.white
+                                        : Colors.black,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold,
+                                  ),
                                 ),
                               ),
                             ],
-                          ),
+                            if (ctrl.isRecordingFlightRecord) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 5, vertical: 1.5),
+                                decoration: BoxDecoration(
+                                  color: Colors.black45,
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(
+                                      color: DjiTheme.djiGreen.withAlpha(160)),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.fiber_manual_record,
+                                        color: DjiTheme.djiGreen, size: 8),
+                                    SizedBox(width: 3),
+                                    Text(
+                                      'LOG',
+                                      style: TextStyle(
+                                        color: DjiTheme.djiGreen,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                      ],
+                      ),
 
-                      const Spacer(),
+                      const SizedBox(width: 8),
 
                       // Bateria (83) 36'52"
                       SmartBatteryPill(snapshot: battSnap),
@@ -432,7 +473,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
           // 4. NOTIFICAÇÕES DE EVENTOS DO CONTROLE / DRONE + ALERTA DE BATERIA
           if (_activeEvent != null)
             Positioned(
-              top: 52,
+              top: (ctrl.lockedBody != null || ctrl.visualTrackingRunning)
+                  ? 98
+                  : 52,
               left: 60,
               right: 60,
               child: Center(
@@ -555,7 +598,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                             builder: (_) => const WaypointsMapScreen()),
                       ),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 5),
                     _DjiLeftIcon(
                       icon: t.isMotorsArmed
                           ? Icons.flight_land
@@ -579,7 +622,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         }
                       },
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 5),
                     _DjiLeftIcon(
                       label: 'H',
                       color: t.flightState == DroneFlightState.rthActive
@@ -594,7 +637,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         }
                       },
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 5),
                     _DjiLeftIcon(
                       icon: Icons.center_focus_strong,
                       color: _showSmartModes ? DjiTheme.djiGreen : Colors.white,
@@ -602,7 +645,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                       onTap: () =>
                           setState(() => _showSmartModes = !_showSmartModes),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 5),
                     _DjiLeftIcon(
                       icon: Icons.gamepad_outlined,
                       color: s.showVirtualJoysticks
@@ -1062,34 +1105,44 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               ),
             ),
 
-          // 10. BOTÃO CENTRAL "STOP" durante Órbita / Follow Me / Waypoints
-          if (t.flightState == DroneFlightState.orbitActive ||
+          // 10. CONTROLE DE RASTREAMENTO VISUAL / FOLLOW / ÓRBITA + PARAR
+          if (ctrl.lockedBody != null ||
+              ctrl.visualTrackingRunning ||
+              t.flightState == DroneFlightState.orbitActive ||
               t.flightState == DroneFlightState.followMeActive ||
               t.flightState == DroneFlightState.waypointsActive)
             Positioned(
-              bottom: 58,
-              left: 0,
-              right: 0,
+              top: 50,
+              left: 56,
+              right: 56,
               child: Center(
-                child: GestureDetector(
-                  onTap: () {
-                    ctrl.stopOrbit();
-                    ctrl.stopFollowMe();
-                    ctrl.pauseWaypointsMission();
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 22, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: DjiTheme.djiRed,
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: const Text(
-                      'Stop',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13),
+                child: _VisualTrackActionBar(controller: ctrl),
+              ),
+            )
+          else if (ctrl.bodyDetectionEnabled &&
+              ctrl.detectedBodies.isNotEmpty &&
+              !_showSmartModes)
+            Positioned(
+              top: 50,
+              left: 64,
+              right: 64,
+              child: Center(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xB80E141B),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                        color: DjiTheme.djiGreen.withValues(alpha: 0.65)),
+                  ),
+                  child: Text(
+                    '${ctrl.detectedBodies.length} ${ctrl.detectedBodies.length == 1 ? 'corpo detectado' : 'corpos detectados'} • Segure sobre um corpo para travar em vermelho',
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: DjiTheme.djiGreen,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                 ),
@@ -1293,3 +1346,213 @@ class _CaptureCatBtn extends StatelessWidget {
     );
   }
 }
+
+class _VisualTrackActionBar extends StatelessWidget {
+  final DroneController controller;
+
+  const _VisualTrackActionBar({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final t = controller.telemetry;
+    final locked = controller.lockedBody;
+    final isOrbit = controller.visualTrackMode == VisualTrackMode.orbit;
+    final missionActive = t.flightState == DroneFlightState.orbitActive ||
+        t.flightState == DroneFlightState.followMeActive ||
+        t.flightState == DroneFlightState.waypointsActive;
+    final isActive = controller.visualTrackingRunning || missionActive;
+    final distMeters = isOrbit
+        ? controller.visualOrbitDistanceMeters
+        : controller.visualFollowDistanceMeters;
+    final isBraking = controller.visualGuidance.isBraking;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color(0xD811151E),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: isBraking
+              ? DjiTheme.djiYellow
+              : (isActive
+                  ? DjiTheme.djiRed
+                  : DjiTheme.djiRed.withValues(alpha: 0.75)),
+          width: 1.3,
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Colors.black54,
+            blurRadius: 10,
+            offset: Offset(0, 3),
+          ),
+        ],
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              isBraking ? Icons.pan_tool_rounded : Icons.gps_fixed,
+              size: 14,
+              color: isBraking ? DjiTheme.djiYellow : DjiTheme.djiRed,
+            ),
+            const SizedBox(width: 5),
+            Text(
+              isBraking
+                  ? 'FREANDO!'
+                  : (locked != null
+                      ? 'Alvo #${locked.id} (${locked.estimatedDistanceMeters.toStringAsFixed(1)}m)'
+                      : 'Modo Ativo'),
+              style: TextStyle(
+                color: isBraking ? DjiTheme.djiYellow : Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(width: 8),
+
+            // Follow vs Órbita
+            _BarModeChip(
+              label: 'Follow',
+              selected: !isOrbit,
+              onTap: () =>
+                  controller.setVisualTrackMode(VisualTrackMode.followStraight),
+            ),
+            const SizedBox(width: 4),
+            _BarModeChip(
+              label: 'Órbita',
+              selected: isOrbit,
+              onTap: () => controller.setVisualTrackMode(VisualTrackMode.orbit),
+            ),
+            const SizedBox(width: 8),
+
+            // Distância configurável (- / Xm / +)
+            GestureDetector(
+              onTap: () {
+                if (isOrbit) {
+                  controller.setVisualOrbitDistance(distMeters - 1.0);
+                } else {
+                  controller.setVisualFollowDistance(distMeters - 1.0);
+                }
+              },
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Icon(Icons.remove_circle_outline,
+                    color: Colors.white70, size: 16),
+              ),
+            ),
+            Text(
+              '${distMeters.round()}m',
+              style: const TextStyle(
+                color: DjiTheme.djiYellow,
+                fontSize: 11.5,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            GestureDetector(
+              onTap: () {
+                if (isOrbit) {
+                  controller.setVisualOrbitDistance(distMeters + 1.0);
+                } else {
+                  controller.setVisualFollowDistance(distMeters + 1.0);
+                }
+              },
+              child: const Padding(
+                padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Icon(Icons.add_circle_outline,
+                    color: Colors.white70, size: 16),
+              ),
+            ),
+            const SizedBox(width: 8),
+
+            // Botão Iniciar / Parar
+            GestureDetector(
+              onTap: () async {
+                if (isActive) {
+                  await controller.stopVisualTracking();
+                  await controller.pauseWaypointsMission();
+                } else {
+                  await controller.startVisualTracking();
+                }
+              },
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                decoration: BoxDecoration(
+                  color: isActive ? DjiTheme.djiRed : DjiTheme.djiGreen,
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      isActive ? Icons.stop : Icons.play_arrow,
+                      size: 14,
+                      color: isActive ? Colors.white : Colors.black,
+                    ),
+                    const SizedBox(width: 3),
+                    Text(
+                      isActive ? 'Parar' : 'Iniciar',
+                      style: TextStyle(
+                        color: isActive ? Colors.white : Colors.black,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            if (!isActive && locked != null) ...[
+              const SizedBox(width: 6),
+              GestureDetector(
+                onTap: controller.unlockBody,
+                child: const Padding(
+                  padding: EdgeInsets.all(2),
+                  child: Icon(Icons.close, color: Colors.white54, size: 16),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BarModeChip extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _BarModeChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+        decoration: BoxDecoration(
+          color: selected ? DjiTheme.primaryBlue : Colors.white10,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: selected ? Colors.white : Colors.white70,
+            fontSize: 10.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
