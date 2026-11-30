@@ -747,7 +747,7 @@ class L900TelemetryParser {
     final cmd = data[3];
 
     // 0x64 (100): Resposta initGpsInfo -> versão + rxID0..3 em data[14..17] quando len == 16
-    if (cmd == funcPosiInitGps) {
+    if (cmd == L900ProtocolConfig.funcPosiInitGps) {
       List<int>? rxId;
       if (data.length >= 18 && data[4] == 16) {
         rxId = List<int>.unmodifiable(data.sublist(14, 18));
@@ -760,7 +760,7 @@ class L900TelemetryParser {
     }
 
     // 0x66 (102): Eventos de calibração & status do controle/drone (`handleMessage`)
-    if (cmd == funcPosiCalib) {
+    if (cmd == L900ProtocolConfig.funcPosiCalib) {
       final evt = _decodeFhStatusEvent(data[6]);
       return ParsedDroneTelemetry(
         hasUpdate: true,
@@ -811,7 +811,7 @@ class L900TelemetryParser {
     }
 
     // 0x65 (101): Telemetria principal `ProtocolOfGPS.setPlaneData` (>= 30 bytes)
-    if (cmd == funcPosiRequestGps && data.length >= 30) {
+    if (cmd == L900ProtocolConfig.funcPosiRequestGps && data.length >= 30) {
       final bd = ByteData.sublistView(data);
 
       // [6..7] Roll, [8..9] Pitch, [10..11] Yaw (uint16 LE em décimos de grau)
