@@ -29,6 +29,11 @@ class L900ProtocolConfig {
   /// Portas UDP REAIS de recepção do stream de vídeo RTP/JPEG/fragmentado do RxDrone / JieLi
   static int videoUdpPortPrimary = 6666;
   static int videoUdpPortSecondary = 2224;
+  static int videoUdpPortTertiary = 2229;
+
+  /// Portas TCP REAIS do stream de vídeo JieLi (`libjl_player.so` TCPRTStreamImpl) e controle legado (`2222`)
+  static const List<int> jieliTcpVideoPorts = [2229, 2224, 2225];
+  static int legacyCtpTcpPort = 2222;
 
   static L900ProtocolProfile activeProfile = L900ProtocolProfile.autoDetect;
 
@@ -37,6 +42,7 @@ class L900ProtocolConfig {
 
   /// Portas UDP candidatas para AutoDetect de vídeo FPV (RxDrone, HFun Pro, FLOW-UFO, KY-UFO, genéricos)
   static const List<int> autoDetectVideoUdpPorts = [
+    2229,
     2224,
     6666,
     8800,
@@ -52,10 +58,12 @@ class L900ProtocolConfig {
     2228,
   ];
 
-  /// IPs de gateway comuns em drones LYZRC L900 / HFun Pro / clones Wi-Fi
+  /// IPs de gateway comuns em drones LYZRC L900 / HFun Pro / RxDrone / clones Wi-Fi
   static const List<String> fallbackGatewayIps = [
-    '192.168.1.1',
     '192.168.80.1',
+    '192.168.1.1',
+    '192.168.100.1',
+    '192.168.8.1',
     '192.168.169.1',
     '192.168.0.1',
     '172.16.10.1',
@@ -71,6 +79,10 @@ class L900ProtocolConfig {
   static const int cmdRocker = 0x6A; // 106
 
   // Comandos GPS exatos (`packageGpsSMessage` -> 8 bytes: funcPosi + funcData)
+  static const int funcPosiInitGps = 0x64; // 100 (`initGpsInfo`)
+  static const int funcDataInitGps = 0x01;
+  static const int funcPosiRequestGps = 0x65; // 101 (`requestGpsInfo`)
+
   static const int funcPosiFlight = 0x68; // 104
   static const int funcDataTakeoff = 0x01;
   static const int funcDataLand = 0x02;
@@ -223,6 +235,22 @@ class L900ProtocolConfig {
     return sum;
   }
 
+  /// Constrói payload JSON exato do protocolo JieLi CTP (`SettingCmd.toString()` / `CmdInfo.toString()`)
+  /// sempre incluindo `"errno":0` (sem `op` no `CTP_KEEP_ALIVE`!).
+  static String buildJieliCtpJson({
+    String? op,
+    Map<String, dynamic>? param,
+  }) {
+    final map = <String, dynamic>{'errno': 0};
+    if (op != null && op.isNotEmpty) {
+      map['op'] = op;
+    }
+    if (param != null && param.isNotEmpty) {
+      map['param'] = param;
+    }
+    return jsonEncode(map);
+  }
+
   /// Constrói frame binário do protocolo JieLi CTP (`CTP:` + topicLen LE + topic + jsonLen LE + json)
   static List<int> buildJieliCtpFrame(String topic, String jsonPayload) {
     final topicBytes = utf8.encode(topic);
@@ -238,6 +266,15 @@ class L900ProtocolConfig {
       (jsonBytes.length >> 24) & 0xFF,
       ...jsonBytes,
     ];
+  }
+
+  /// Constrói frame legado do `CommandHub` (`TCP:2222`): `"CTP:%04d %04d %04d "` + params UTF-8.
+  static List<int> buildLegacyJieliFrame(int id, int cmd, [String params = '']) {
+    final paramBytes = params.isEmpty ? const <int>[] : utf8.encode(params);
+    final hdr = 'CTP:${id.toString().padLeft(4, '0')} '
+        '${cmd.toString().padLeft(4, '0')} '
+        '${paramBytes.length.toString().padLeft(4, '0')} ';
+    return <int>[...utf8.encode(hdr), ...paramBytes];
   }
 
   /// Formata `yyyyMMddHHmmss` exigido pelo comando `DATE_TIME` do JieLi CTP.
@@ -268,8 +305,8 @@ class LearnedDroneEndpoint {
     required this.videoTransportKey,
     required this.videoLabel,
     required this.videoPort,
-    this.ctpAccessVer = '25',
-    this.ctpFormat = 0,
+    this.ctpAccessVer = '34',
+    this.ctpFormat = 1,
     required this.updatedAt,
   });
 
@@ -292,9 +329,9 @@ class LearnedDroneEndpoint {
         controlPort: json['controlPort'] as int? ?? 3456,
         videoTransportKey: json['videoTransportKey'] as String? ?? '',
         videoLabel: json['videoLabel'] as String? ?? '',
-        videoPort: json['videoPort'] as int? ?? 2224,
-        ctpAccessVer: json['ctpAccessVer'] as String? ?? '25',
-        ctpFormat: json['ctpFormat'] as int? ?? 0,
+        videoPort: json['videoPort'] as int? ?? 2229,
+        ctpAccessVer: json['ctpAccessVer'] as String? ?? '34',
+        ctpFormat: json['ctpFormat'] as int? ?? 1,
         updatedAt: DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
             DateTime.now(),
       );
@@ -688,8 +725,9 @@ class DecodedVideoUnit {
   });
 }
 
-/// Montador de fragmentos UDP `2224` do JieLi AC79 (`<BxHIII4x`: cabeçalho de 20 bytes por peça).
-/// Suporta múltiplos fragmentos no mesmo datagrama UDP e entrega fora de ordem dentro do frame.
+/// Montador unificado de fragmentos UDP `2224`/`2229` JieLi:
+/// 1) `libjl_player.so` (`udp_recv_parse`, cabeçalho de 20 bytes `<BBHIIII`, múltiplas peças/datagrama, tipos 1=audio,2=JPEG,3=H264,5=misto,8=meta)
+/// 2) `libav_stream.so` (`AVPlayer`, cabeçalhos de 17 bytes `[seq,total,off,ts,type]` e 13 bytes `[seq,total,off,type]`)
 class JieLi2224FragmentReassembler {
   static const int _maxFrameBytes = 2 * 1024 * 1024;
 
@@ -697,21 +735,29 @@ class JieLi2224FragmentReassembler {
   int _totalLen = 0;
   int _bytesReceived = 0;
   int _activeKind = 2;
+  int _activeHdrSize = 20;
   Uint8List? _buffer;
   Uint8List? _filled;
+
+  bool get hasBufferedData => _buffer != null && _bytesReceived > 0;
 
   void reset() {
     _activeFrameId = null;
     _totalLen = 0;
     _bytesReceived = 0;
+    _activeKind = 2;
+    _activeHdrSize = 20;
     _buffer = null;
     _filled = null;
   }
 
-  List<DecodedVideoUnit> feedDatagram(Uint8List datagram) {
+  List<DecodedVideoUnit> feedDatagram(
+    Uint8List datagram, {
+    String sourceTagPrefix = 'JieLi UDP:2224',
+  }) {
     if (datagram.length < 4) return const [];
 
-    // Se vier JPEG puro completo sem cabeçalho de 20 bytes, também aceita
+    // Se vier JPEG puro completo sem cabeçalho de fragmentação, também aceita
     if (datagram[0] == 0xFF && datagram[1] == 0xD8 && datagram.length >= 16) {
       final complete = extractCompleteJpeg(datagram);
       if (complete != null) {
@@ -719,16 +765,49 @@ class JieLi2224FragmentReassembler {
           DecodedVideoUnit(
             kind: VideoPayloadKind.jpeg,
             data: complete,
-            transportTag: 'JieLi UDP:2224 Raw JPEG',
+            transportTag: '$sourceTagPrefix Raw JPEG',
           ),
         ];
       }
     }
 
-    if (datagram.length < 20) return const [];
+    // Annex-B direto sem wrapper
+    if (datagram.length >= 6 &&
+        datagram[0] == 0x00 &&
+        datagram[1] == 0x00 &&
+        datagram[2] == 0x00 &&
+        datagram[3] == 0x01) {
+      return [
+        DecodedVideoUnit(
+          kind: VideoPayloadKind.h264AnnexB,
+          data: datagram,
+          transportTag: '$sourceTagPrefix Raw H.264',
+        ),
+      ];
+    }
 
+    // Pass 1: Cabeçalho padrão 20 bytes (`libjl_player.so` udp_recv_parse)
+    if (datagram.length >= 20) {
+      final out = _parse20BytePieces(datagram, sourceTagPrefix);
+      if (out != null) return out;
+    }
+
+    // Pass 2: Fallback legado `libav_stream.so` 17 bytes (`head_type=1/2`) ou 13 bytes (`head_type=0/3+`)
+    for (final hdrSize in const [17, 13]) {
+      final legacy = _tryParseLegacyHeader(datagram, hdrSize, sourceTagPrefix);
+      if (legacy != null) return legacy;
+    }
+
+    return const [];
+  }
+
+  List<DecodedVideoUnit>? _parse20BytePieces(
+    Uint8List datagram,
+    String sourceTagPrefix,
+  ) {
     final out = <DecodedVideoUnit>[];
     int pos = 0;
+    int validPieces = 0;
 
     while (pos + 20 <= datagram.length) {
       final kind = datagram[pos] & 0x7F;
@@ -745,78 +824,303 @@ class JieLi2224FragmentReassembler {
           (datagram[pos + 13] << 8) |
           (datagram[pos + 14] << 16) |
           (datagram[pos + 15] << 24);
-      pos += 20;
 
-      // kind 2 = JPEG, kind 3 = H.264
-      if ((kind != 2 && kind != 3) ||
+      if (!_isSupportedJieliKind(kind) ||
           pieceLen <= 0 ||
-          pos + pieceLen > datagram.length ||
+          pos + 20 + pieceLen > datagram.length ||
           totalLen < 4 ||
           totalLen > _maxFrameBytes ||
           offset + pieceLen > totalLen) {
         break;
       }
 
-      if (_activeFrameId != frameId ||
-          _totalLen != totalLen ||
-          _activeKind != kind ||
-          _buffer == null) {
-        // Ignora fragmentos muito atrasados se já estivermos em frame mais novo
-        if (_activeFrameId != null &&
-            _isOlderCounter(frameId, _activeFrameId!) &&
-            _bytesReceived > 0) {
-          pos += pieceLen;
-          continue;
-        }
-        _activeFrameId = frameId;
-        _totalLen = totalLen;
-        _activeKind = kind;
-        _bytesReceived = 0;
-        _buffer = Uint8List(totalLen);
-        _filled = Uint8List(totalLen);
+      pos += 20;
+      validPieces++;
+
+      // Tipo 1 (PCM audio) ou 8 (metadata): pula sem interromper peças seguintes do datagrama!
+      if (kind != 2 && kind != 3 && kind != 5) {
+        pos += pieceLen;
+        continue;
       }
 
-      final buf = _buffer!;
-      final filled = _filled!;
-      for (int i = 0; i < pieceLen; i++) {
-        final dstIdx = offset + i;
-        if (filled[dstIdx] == 0) {
-          filled[dstIdx] = 1;
-          buf[dstIdx] = datagram[pos + i];
-          _bytesReceived++;
-        }
-      }
+      final slice = Uint8List.sublistView(datagram, pos, pos + pieceLen);
       pos += pieceLen;
 
-      if (_bytesReceived >= _totalLen) {
-        final completeBytes = buf;
-        final kindSnap = _activeKind;
-        reset();
-        if (kindSnap == 2) {
-          final jpeg = extractCompleteJpeg(completeBytes);
-          if (jpeg != null) {
-            out.add(DecodedVideoUnit(
-              kind: VideoPayloadKind.jpeg,
-              data: jpeg,
-              transportTag: 'JieLi UDP:2224 (20B Fragments)',
-            ));
-          }
-        } else if (kindSnap == 3) {
-          out.add(DecodedVideoUnit(
-            kind: VideoPayloadKind.h264AnnexB,
-            data: completeBytes,
-            transportTag: 'JieLi UDP:2224 H.264',
-          ));
-        }
+      final assembled = _pushFragment(
+        hdrSize: 20,
+        kind: kind,
+        frameId: frameId,
+        totalLen: totalLen,
+        offset: offset,
+        slice: slice,
+        sourceTagPrefix: sourceTagPrefix,
+        tagLabel: '20B Fragments',
+      );
+      if (assembled != null) {
+        out.add(assembled);
       }
     }
 
-    return out;
+    return validPieces > 0 ? out : null;
   }
+
+  List<DecodedVideoUnit>? _tryParseLegacyHeader(
+    Uint8List datagram,
+    int hdrSize,
+    String sourceTagPrefix,
+  ) {
+    if (datagram.length <= hdrSize) return null;
+    final frameId = datagram[0] |
+        (datagram[1] << 8) |
+        (datagram[2] << 16) |
+        (datagram[3] << 24);
+    final totalLen = datagram[4] |
+        (datagram[5] << 8) |
+        (datagram[6] << 16) |
+        (datagram[7] << 24);
+    final offset = datagram[8] |
+        (datagram[9] << 8) |
+        (datagram[10] << 16) |
+        (datagram[11] << 24);
+    final kind = datagram[hdrSize - 1] & 0x7F;
+    final payloadLen = datagram.length - hdrSize;
+
+    if ((kind != 2 && kind != 3 && kind != 4 && kind != 5) ||
+        totalLen < 4 ||
+        totalLen > _maxFrameBytes ||
+        offset + payloadLen > totalLen) {
+      return null;
+    }
+
+    final sameActive = _activeHdrSize == hdrSize &&
+        _activeFrameId == frameId &&
+        _totalLen == totalLen;
+    final p0 = datagram[hdrSize];
+    final p1 = payloadLen > 1 ? datagram[hdrSize + 1] : 0;
+    final looksLikeStart = offset == 0 &&
+        ((p0 == 0xFF && p1 == 0xD8) ||
+            (payloadLen >= 4 &&
+                p0 == 0x00 &&
+                p1 == 0x00 &&
+                (datagram[hdrSize + 2] == 0x01 ||
+                    (datagram[hdrSize + 2] == 0x00 &&
+                        datagram[hdrSize + 3] == 0x01))));
+
+    if (!sameActive && !looksLikeStart) {
+      return null;
+    }
+
+    final slice = Uint8List.sublistView(datagram, hdrSize);
+    final unit = _pushFragment(
+      hdrSize: hdrSize,
+      kind: kind == 4 ? 3 : kind,
+      frameId: frameId,
+      totalLen: totalLen,
+      offset: offset,
+      slice: slice,
+      sourceTagPrefix: sourceTagPrefix,
+      tagLabel: '${hdrSize}B AVPlayer',
+    );
+    return unit == null ? const [] : [unit];
+  }
+
+  DecodedVideoUnit? _pushFragment({
+    required int hdrSize,
+    required int kind,
+    required int frameId,
+    required int totalLen,
+    required int offset,
+    required Uint8List slice,
+    required String sourceTagPrefix,
+    required String tagLabel,
+  }) {
+    if (_activeFrameId != frameId ||
+        _totalLen != totalLen ||
+        _activeKind != kind ||
+        _activeHdrSize != hdrSize ||
+        _buffer == null) {
+      if (_activeFrameId != null &&
+          _activeHdrSize == hdrSize &&
+          _isOlderCounter(frameId, _activeFrameId!) &&
+          _bytesReceived > 0) {
+        return null;
+      }
+      _activeFrameId = frameId;
+      _totalLen = totalLen;
+      _activeKind = kind;
+      _activeHdrSize = hdrSize;
+      _bytesReceived = 0;
+      _buffer = Uint8List(totalLen);
+      _filled = Uint8List(totalLen);
+    }
+
+    final buf = _buffer!;
+    final filled = _filled!;
+    for (int i = 0; i < slice.length; i++) {
+      final dstIdx = offset + i;
+      if (filled[dstIdx] == 0) {
+        filled[dstIdx] = 1;
+        buf[dstIdx] = slice[i];
+        _bytesReceived++;
+      }
+    }
+
+    if (_bytesReceived < _totalLen) return null;
+
+    final completeBytes = buf;
+    final kindSnap = _activeKind;
+    reset();
+    return classifyJieliVideoFrame(
+      kindSnap,
+      completeBytes,
+      transportTag: '$sourceTagPrefix ($tagLabel)',
+    );
+  }
+
+  static bool _isSupportedJieliKind(int kind) =>
+      kind == 1 || kind == 2 || kind == 3 || kind == 5 || kind == 8;
 
   static bool _isOlderCounter(int candidate, int current) {
     final diff = (current - candidate) & 0xFFFFFFFF;
     return diff > 0 && diff < 0x80000000;
+  }
+}
+
+/// Classifica frame completo JieLi (tipo 2=JPEG, 3=H.264, 5=auto JPEG/H.264).
+DecodedVideoUnit? classifyJieliVideoFrame(
+  int kind,
+  Uint8List bytes, {
+  required String transportTag,
+}) {
+  if (bytes.length < 4) return null;
+  if (kind == 2) {
+    final jpeg = extractCompleteJpeg(bytes);
+    if (jpeg == null) return null;
+    return DecodedVideoUnit(
+      kind: VideoPayloadKind.jpeg,
+      data: jpeg,
+      transportTag: transportTag,
+    );
+  }
+  if (kind == 5 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+    final jpeg = extractCompleteJpeg(bytes);
+    if (jpeg != null) {
+      return DecodedVideoUnit(
+        kind: VideoPayloadKind.jpeg,
+        data: jpeg,
+        transportTag: transportTag,
+      );
+    }
+  }
+  if (kind == 3 || kind == 5) {
+    return DecodedVideoUnit(
+      kind: VideoPayloadKind.h264AnnexB,
+      data: _ensureAnnexBStartCode(bytes),
+      transportTag: '$transportTag H.264',
+    );
+  }
+  return null;
+}
+
+Uint8List _ensureAnnexBStartCode(Uint8List bytes) {
+  if (bytes.length >= 4 &&
+      bytes[0] == 0x00 &&
+      bytes[1] == 0x00 &&
+      (bytes[2] == 0x01 || (bytes[2] == 0x00 && bytes[3] == 0x01))) {
+    return bytes;
+  }
+  // Se vier 1 NALU cru sem start code (0x67/0x68/0x65/0x61/0x41...), envolve com 00 00 00 01
+  final out = Uint8List(4 + bytes.length);
+  out[3] = 0x01;
+  out.setRange(4, out.length, bytes);
+  return out;
+}
+
+/// Parser incremental TCP do `libjl_player.so` (`tcp_client_create` / `tcp_receiver_runnable`
+/// nas portas 2224, 2225 e 2229): cada pacote traz 20 bytes de cabeçalho seguidos diretamente
+/// pelos `frameSize` bytes completos do quadro (sem sub-fragmentos UDP).
+class JieLiTcpVideoParser {
+  static const int _maxFrameBytes = 2 * 1024 * 1024;
+  final List<int> _buffer = [];
+  final String transportTag;
+
+  JieLiTcpVideoParser({this.transportTag = 'JieLi TCP:2229'});
+
+  void clear() => _buffer.clear();
+
+  List<DecodedVideoUnit> feed(List<int> chunk) {
+    if (chunk.isEmpty) return const [];
+    if (_buffer.length + chunk.length > _maxFrameBytes * 2) {
+      _buffer.clear();
+    }
+    _buffer.addAll(chunk);
+
+    final out = <DecodedVideoUnit>[];
+    int pos = 0;
+
+    while (pos + 20 <= _buffer.length) {
+      final kind = _buffer[pos] & 0x7F;
+      final frameSize = _buffer[pos + 8] |
+          (_buffer[pos + 9] << 8) |
+          (_buffer[pos + 10] << 16) |
+          (_buffer[pos + 11] << 24);
+
+      if ((kind != 1 && kind != 2 && kind != 3 && kind != 5 && kind != 8) ||
+          frameSize <= 0 ||
+          frameSize > _maxFrameBytes) {
+        // Fallback se um firmware enviar JPEG bruto direto em TCP sem wrapper de 20B
+        if (_buffer[pos] == 0xFF && _buffer[pos + 1] == 0xD8) {
+          final slice = Uint8List.fromList(_buffer.sublist(pos));
+          final jpeg = extractCompleteJpeg(slice);
+          if (jpeg != null) {
+            out.add(DecodedVideoUnit(
+              kind: VideoPayloadKind.jpeg,
+              data: jpeg,
+              transportTag: '$transportTag Raw JPEG',
+            ));
+            final endIdx = _findJpegEnd(_buffer, pos);
+            pos = endIdx >= 0 ? endIdx : _buffer.length;
+            continue;
+          }
+          break;
+        }
+        pos++;
+        continue;
+      }
+
+      if (pos + 20 + frameSize > _buffer.length) {
+        break;
+      }
+
+      if (kind == 2 || kind == 3 || kind == 5) {
+        final payload = Uint8List.fromList(
+          _buffer.sublist(pos + 20, pos + 20 + frameSize),
+        );
+        final unit = classifyJieliVideoFrame(
+          kind,
+          payload,
+          transportTag: transportTag,
+        );
+        if (unit != null) {
+          out.add(unit);
+        }
+      }
+      pos += 20 + frameSize;
+    }
+
+    if (pos > 0) {
+      _buffer.removeRange(0, pos);
+    }
+    return out;
+  }
+
+  static int _findJpegEnd(List<int> buf, int start) {
+    for (int i = start + 2; i < buf.length - 1; i++) {
+      if (buf[i] == 0xFF && buf[i + 1] == 0xD9) {
+        return i + 2;
+      }
+    }
+    return -1;
   }
 }
 
@@ -893,16 +1197,18 @@ class RtpVideoReassembler {
     Uint8List data, {
     String sourceTag = 'UDP:6666',
     bool isHevc = false,
+    int? expectedPayloadType,
   }) {
     if (data.length < 4) return const [];
 
-    // 1. Verifica pacote RTP versão 2 (`(b0 >> 6) == 2`)
+    // 1. Verifica pacote RTP versão 2 (`(b0 >> 6) == 2`), ignorando RTCP (PT 72..79)
     if (data.length >= 12 && (data[0] >> 6) == 2) {
       final hasPad = (data[0] & 0x20) != 0;
       final hasExt = (data[0] & 0x10) != 0;
       final csrcCount = data[0] & 0x0F;
       final marker = (data[1] & 0x80) != 0;
       final pt = data[1] & 0x7F;
+      if (pt >= 72 && pt <= 79) return const [];
       final ts = (data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7];
 
       int off = 12 + csrcCount * 4;
@@ -921,7 +1227,18 @@ class RtpVideoReassembler {
       final payload = Uint8List.sublistView(data, off, endLen);
       if (pt == 26) {
         return _handleRtpJpeg(ts, payload, marker, sourceTag);
-      } else if (pt == 96 || pt == 97 || pt == 98) {
+      } else if ((expectedPayloadType != null && pt == expectedPayloadType) ||
+          (pt >= 96 && pt <= 127)) {
+        final embedded = extractCompleteJpeg(payload);
+        if (embedded != null) {
+          return [
+            DecodedVideoUnit(
+              kind: VideoPayloadKind.jpeg,
+              data: embedded,
+              transportTag: '$sourceTag RTP-RawJPEG',
+            ),
+          ];
+        }
         return isHevc
             ? _handleRtpH265(payload, marker, sourceTag)
             : _handleRtpH264(payload, marker, sourceTag);

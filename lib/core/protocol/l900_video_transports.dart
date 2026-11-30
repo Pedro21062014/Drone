@@ -30,6 +30,8 @@ class RtspStreamClient {
   int _cseq = 1;
   bool _isMjpeg = true;
   bool _isHevc = false;
+  int? _videoPayloadType;
+  int _interleavedChannel = 0;
   bool _udpFallbackTried = false;
   bool _closed = false;
   int _rtpPort = 40010;
@@ -121,7 +123,7 @@ class RtspStreamClient {
         final channel = _rxBuf[consumed + 1];
         final pktLen = (_rxBuf[consumed + 2] << 8) | _rxBuf[consumed + 3];
         if (consumed + 4 + pktLen > _rxBuf.length) break;
-        if (channel == 0 && pktLen > 0) {
+        if (channel == _interleavedChannel && pktLen > 0) {
           final rtp = Uint8List.fromList(
             _rxBuf.sublist(consumed + 4, consumed + 4 + pktLen),
           );
@@ -129,6 +131,7 @@ class RtspStreamClient {
             rtp,
             sourceTag: 'RTSP:$port$path',
             isHevc: _isHevc,
+            expectedPayloadType: _videoPayloadType,
           );
           for (final u in units) {
             onUnit(u);
@@ -198,6 +201,12 @@ class RtspStreamClient {
       _sessionId = sessMatch.group(1)!.trim();
     }
 
+    final interMatch =
+        RegExp(r'interleaved=(\d+)', caseSensitive: false).firstMatch(headers);
+    if (interMatch != null) {
+      _interleavedChannel = int.tryParse(interMatch.group(1) ?? '0') ?? 0;
+    }
+
     if (body.isNotEmpty) {
       _parseSdp(body);
     }
@@ -252,6 +261,7 @@ class RtspStreamClient {
               dg.data,
               sourceTag: 'RTSP-UDP:$port$path',
               isHevc: _isHevc,
+              expectedPayloadType: _videoPayloadType,
             );
             for (final u in units) {
               onUnit(u);
@@ -277,21 +287,31 @@ class RtspStreamClient {
       final lower = line.toLowerCase();
       if (lower.startsWith('m=video')) {
         inVideo = true;
-        if (lower.contains(' 26') && !lower.contains(' 96')) {
-          _isMjpeg = true;
+        final parts = lower.split(RegExp(r'\s+'));
+        if (parts.length >= 4) {
+          final firstPt = int.tryParse(parts[3]);
+          if (firstPt != null) {
+            _videoPayloadType = firstPt;
+            if (firstPt == 26) _isMjpeg = true;
+          }
         }
       } else if (lower.startsWith('m=')) {
         inVideo = false;
       } else if (inVideo && lower.startsWith('a=rtpmap:')) {
+        final ptMatch = RegExp(r'a=rtpmap:(\d+)').firstMatch(lower);
+        final ptVal = ptMatch != null ? int.tryParse(ptMatch.group(1)!) : null;
         if (lower.contains('jpeg/')) {
           _isMjpeg = true;
           _isHevc = false;
+          _videoPayloadType = ptVal ?? 26;
         } else if (lower.contains('h265/') || lower.contains('hevc/')) {
           _isMjpeg = false;
           _isHevc = true;
+          if (ptVal != null) _videoPayloadType = ptVal;
         } else if (lower.contains('h264/')) {
           _isMjpeg = false;
           _isHevc = false;
+          if (ptVal != null) _videoPayloadType = ptVal;
         }
       } else if (inVideo && lower.startsWith('a=control:')) {
         final ctrl = line.substring(10).trim();
@@ -506,3 +526,203 @@ class LeweiTcpClient {
     _tcp = null;
   }
 }
+
+/// Metadados extraídos de `http://<ip>:8080/mnt/spiflash/res/dev_desc.txt` (`AppUtils.parseDeviceDescTxt`).
+class JieliDeviceDesc {
+  final int videoFormat; // 0 = JPEG, 1 = H.264 (default RxDrone = 1)
+  final int netMode; // 0 = TCP (2229/2224/2225, default RxDrone = 0), 1 = UDP (2229)
+  final bool rearSupported;
+  final String rawText;
+
+  const JieliDeviceDesc({
+    this.videoFormat = 1,
+    this.netMode = 0,
+    this.rearSupported = false,
+    this.rawText = '',
+  });
+}
+
+/// Busca `dev_desc.txt` na porta HTTP 8080 exatamente como `hdservice/CommunicationService` no RxDrone.
+Future<JieliDeviceDesc?> fetchJieliDeviceDesc(
+  String host, {
+  Duration timeout = const Duration(milliseconds: 900),
+}) async {
+  final client = HttpClient()..connectionTimeout = timeout;
+  try {
+    final req = await client
+        .getUrl(Uri.parse('http://$host:8080/mnt/spiflash/res/dev_desc.txt'))
+        .timeout(timeout);
+    final resp = await req.close().timeout(timeout);
+    if (resp.statusCode != 200) return null;
+    final body = await resp.transform(utf8.decoder).join().timeout(timeout);
+    if (body.trim().isEmpty) return null;
+    final parsed = jsonDecode(body);
+    if (parsed is! Map<String, dynamic>) return null;
+    final rtsType = '${parsed['rts_type'] ?? '1'}';
+    final netType = '${parsed['net_type'] ?? '0'}';
+    final behind = parsed['behind_support'];
+    final rearOk = behind is List && behind.isNotEmpty;
+    return JieliDeviceDesc(
+      videoFormat: rtsType == '0' ? 0 : 1,
+      netMode: netType == '1' ? 1 : 0,
+      rearSupported: rearOk,
+      rawText: body,
+    );
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Cliente TCP de vídeo do `libjl_player.so` (`TCPRTStreamImpl` nas portas 2229, 2224 e 2225).
+class JieLiTcpVideoClient {
+  final String host;
+  final int port;
+  final VideoUnitCallback onUnit;
+  final void Function(String tag)? onConnected;
+
+  Socket? _tcp;
+  late final JieLiTcpVideoParser _parser;
+  bool _closed = false;
+  bool _announced = false;
+
+  JieLiTcpVideoClient({
+    required this.host,
+    required this.port,
+    required this.onUnit,
+    this.onConnected,
+  }) {
+    _parser = JieLiTcpVideoParser(transportTag: 'JieLi TCP:$port');
+  }
+
+  bool get isConnected => _tcp != null && !_closed;
+
+  Future<bool> start({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_closed) return false;
+    try {
+      _tcp = await Socket.connect(host, port, timeout: timeout);
+      if (_closed) {
+        await close();
+        return false;
+      }
+      _tcp!.listen(
+        (data) {
+          if (_closed) return;
+          final units = _parser.feed(data);
+          if (units.isNotEmpty && !_announced) {
+            _announced = true;
+            onConnected?.call('JieLi TCP:$port');
+          }
+          for (final u in units) {
+            onUnit(u);
+          }
+        },
+        onError: (_) => close(),
+        onDone: () => close(),
+      );
+      return true;
+    } catch (_) {
+      await close();
+      return false;
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    _parser.clear();
+    try {
+      await _tcp?.close();
+    } catch (_) {}
+    _tcp = null;
+  }
+}
+
+/// Cliente TCP legado do `CommandHub` (`TCP:2222`: `"CTP:%04d %04d %04d "`):
+/// envia inicialização `0029`, `0005`, `0011`, `0026`, `0056`, `0057`, `0061` (frontal) / `0050` (traseira)
+/// e heartbeat `CTP:9999 9993 0000 ` a cada 4 segundos para liberar UDP:2224 em firmwares antigos.
+class JieLiLegacyControlClient {
+  final String host;
+  final int port;
+  final void Function(String tag)? onConnected;
+
+  Socket? _tcp;
+  Timer? _heartbeat;
+  bool _closed = false;
+
+  JieLiLegacyControlClient({
+    required this.host,
+    this.port = 2222,
+    this.onConnected,
+  });
+
+  bool get isConnected => _tcp != null && !_closed;
+
+  Future<bool> start({
+    bool useRearCamera = false,
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    if (_closed) return false;
+    try {
+      _tcp = await Socket.connect(host, port, timeout: timeout);
+      if (_closed) {
+        await close();
+        return false;
+      }
+      onConnected?.call('JieLi Legacy TCP:$port');
+      _tcp!.listen(
+        (_) {},
+        onError: (_) => close(),
+        onDone: () => close(),
+      );
+
+      _sendCmd(29, '0 1');
+      _sendCmd(5, ' ');
+      _sendCmd(11);
+      _sendCmd(26);
+      await Future.delayed(const Duration(milliseconds: 120));
+      if (_closed || _tcp == null) return false;
+      _sendCmd(56);
+      _sendCmd(57);
+      _sendCmd(useRearCamera ? 50 : 61);
+
+      _heartbeat?.cancel();
+      _heartbeat = Timer.periodic(const Duration(seconds: 4), (_) {
+        if (!_closed) {
+          _sendHeartbeat();
+        }
+      });
+      return true;
+    } catch (_) {
+      await close();
+      return false;
+    }
+  }
+
+  void switchCamera(bool useRearCamera) {
+    if (_closed || _tcp == null) return;
+    _sendCmd(useRearCamera ? 50 : 61);
+  }
+
+  void _sendCmd(int cmd, [String params = '']) {
+    try {
+      _tcp?.add(L900ProtocolConfig.buildLegacyJieliFrame(1, cmd, params));
+    } catch (_) {}
+  }
+
+  void _sendHeartbeat() {
+    try {
+      _tcp?.add(L900ProtocolConfig.buildLegacyJieliFrame(9999, 9993));
+    } catch (_) {}
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    _heartbeat?.cancel();
+    try {
+      await _tcp?.close();
+    } catch (_) {}
+    _tcp = null;
+  }
+}
+

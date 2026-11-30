@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
@@ -8,6 +10,7 @@ import 'package:skyfly_l900/core/managers/storage_manager.dart';
 import 'package:skyfly_l900/core/models/drone_telemetry.dart';
 import 'package:skyfly_l900/core/models/flight_log.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
+import 'package:skyfly_l900/core/protocol/h264_native_decoder.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
 import 'package:skyfly_l900/main.dart';
 
@@ -299,7 +302,7 @@ void main() {
     expect(L900ProtocolConfig.activeProfile, L900ProtocolProfile.autoDetect);
     expect(
       L900ProtocolConfig.autoDetectVideoUdpPorts,
-      containsAll([2224, 6666, 8800, 8888, 8080, 50000, 1234, 7070]),
+      containsAll([2229, 2224, 6666, 8800, 8888, 8080, 50000, 1234, 7070]),
     );
 
     final storage = StorageManager();
@@ -312,6 +315,9 @@ void main() {
       videoPort: 8888,
       updatedAt: DateTime(2026, 11, 30, 14, 0),
     );
+    expect(learned.ctpAccessVer, '34');
+    expect(learned.ctpFormat, 1);
+
     await storage.saveLearnedEndpoint(learned);
     final loaded = await storage.loadLearnedEndpoint();
     expect(loaded, isNotNull);
@@ -321,6 +327,206 @@ void main() {
 
     await storage.clearLearnedEndpoint();
     expect(await storage.loadLearnedEndpoint(), isNull);
+  });
+
+  test('RxDrone JieLi CTP JSON, CommandHub TCP:2222 e GPS init FH< (0x64/0x65)', () {
+    expect(L900ProtocolConfig.buildJieliCtpJson(), '{"errno":0}');
+    final accessJson = L900ProtocolConfig.buildJieliCtpJson(
+      op: 'PUT',
+      param: {'type': '0', 'ver': '34'},
+    );
+    final decoded = jsonDecode(accessJson) as Map<String, dynamic>;
+    expect(decoded['errno'], 0);
+    expect(decoded['op'], 'PUT');
+    expect((decoded['param'] as Map<String, dynamic>)['ver'], '34');
+
+    final legacyCmd = utf8.decode(
+      L900ProtocolConfig.buildLegacyJieliFrame(1, 29, '0 1'),
+    );
+    expect(legacyCmd, 'CTP:0001 0029 0003 0 1');
+
+    final legacyHb = utf8.decode(
+      L900ProtocolConfig.buildLegacyJieliFrame(9999, 9993),
+    );
+    expect(legacyHb, 'CTP:9999 9993 0000 ');
+
+    final gpsInit = L900ProtocolConfig.buildFhCommandPacket(
+      L900ProtocolConfig.funcPosiInitGps,
+      L900ProtocolConfig.funcDataInitGps,
+    );
+    expect(gpsInit, [0x46, 0x48, 0x3C, 0x64, 0x01, 0x00, 0x01, 0x64]);
+  });
+
+  test('JieLi2224FragmentReassembler trata multi-peças com áudio kind=1 e headers 17B/13B', () {
+    Uint8List build20BPiece({
+      required int kind,
+      required int frameId,
+      required int totalLen,
+      required int offset,
+      required Uint8List payload,
+    }) {
+      final buf = Uint8List(20 + payload.length);
+      final bd = ByteData.sublistView(buf);
+      buf[0] = kind;
+      bd.setUint16(2, payload.length, Endian.little);
+      bd.setUint32(4, frameId, Endian.little);
+      bd.setUint32(8, totalLen, Endian.little);
+      bd.setUint32(12, offset, Endian.little);
+      buf.setRange(20, 20 + payload.length, payload);
+      return buf;
+    }
+
+    final reassembler = JieLi2224FragmentReassembler();
+    final audioPiece = build20BPiece(
+      kind: 1,
+      frameId: 10,
+      totalLen: 8,
+      offset: 0,
+      payload: Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]),
+    );
+    final h264Body = Uint8List.fromList([0x65, 0x88, 0x84, 0x21, 0x11]);
+    final videoPiece = build20BPiece(
+      kind: 3,
+      frameId: 11,
+      totalLen: h264Body.length,
+      offset: 0,
+      payload: h264Body,
+    );
+    final multiDatagram = Uint8List.fromList([...audioPiece, ...videoPiece]);
+    final units = reassembler.feedDatagram(
+      multiDatagram,
+      sourceTagPrefix: 'JieLi UDP:2229',
+    );
+    expect(units.length, 1);
+    expect(units.first.kind, VideoPayloadKind.h264AnnexB);
+    expect(units.first.data.sublist(0, 4), [0x00, 0x00, 0x00, 0x01]);
+    expect(units.first.data.sublist(4), h264Body);
+
+    // Header legado 17 bytes (`libav_stream.so`) JPEG completo
+    final jpeg = Uint8List.fromList([0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
+    final pkt17 = Uint8List(17 + jpeg.length);
+    final bd17 = ByteData.sublistView(pkt17);
+    bd17.setUint32(0, 55, Endian.little);
+    bd17.setUint32(4, jpeg.length, Endian.little);
+    bd17.setUint32(8, 0, Endian.little);
+    pkt17[16] = 2;
+    pkt17.setRange(17, 17 + jpeg.length, jpeg);
+    final out17 = reassembler.feedDatagram(pkt17);
+    expect(out17.length, 1);
+    expect(out17.first.kind, VideoPayloadKind.jpeg);
+    expect(out17.first.data, jpeg);
+
+    // Header legado 13 bytes (`libav_stream.so`) H.264 Annex-B
+    final annexB = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00]);
+    final pkt13 = Uint8List(13 + annexB.length);
+    final bd13 = ByteData.sublistView(pkt13);
+    bd13.setUint32(0, 56, Endian.little);
+    bd13.setUint32(4, annexB.length, Endian.little);
+    bd13.setUint32(8, 0, Endian.little);
+    pkt13[12] = 3;
+    pkt13.setRange(13, 13 + annexB.length, annexB);
+    final out13 = reassembler.feedDatagram(pkt13);
+    expect(out13.length, 1);
+    expect(out13.first.kind, VideoPayloadKind.h264AnnexB);
+    expect(out13.first.data, annexB);
+  });
+
+  test('JieLiTcpVideoParser e RtpVideoReassembler com PT dinâmico e filtro RTCP', () {
+    Uint8List buildTcpFrame(int kind, int seq, List<int> payload) {
+      final buf = Uint8List(20 + payload.length);
+      final bd = ByteData.sublistView(buf);
+      buf[0] = kind;
+      bd.setUint32(4, seq, Endian.little);
+      bd.setUint32(8, payload.length, Endian.little);
+      buf.setRange(20, 20 + payload.length, payload);
+      return buf;
+    }
+
+    final tcpParser = JieLiTcpVideoParser(transportTag: 'JieLi TCP:2229');
+    final fAudio = buildTcpFrame(1, 1, [9, 9, 9, 9]);
+    final fJpeg = buildTcpFrame(5, 2, [0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+    final fH264 = buildTcpFrame(3, 3, [0x00, 0x00, 0x00, 0x01, 0x65, 0x77]);
+    final stream = [...fAudio, ...fJpeg, ...fH264];
+
+    final outA = tcpParser.feed(stream.sublist(0, 31));
+    expect(outA, isEmpty);
+    final outB = tcpParser.feed(stream.sublist(31));
+    expect(outB.length, 2);
+    expect(outB[0].kind, VideoPayloadKind.jpeg);
+    expect(outB[1].kind, VideoPayloadKind.h264AnnexB);
+
+    final rtp = RtpVideoReassembler();
+    // RTCP SR (PT=200 & 0x7F = 72) deve ser ignorado
+    final rtcp = Uint8List.fromList([
+      0x80, 0xC8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
+      0x00, 0x00, 0x00, 0x00,
+    ]);
+    expect(rtp.feedPacket(rtcp), isEmpty);
+
+    // RTP dinâmico PT=102 com H.264 Single NALU
+    final rtp102 = Uint8List.fromList([
+      0x80, 0xE6, 0x00, 0x05, 0x00, 0x00, 0x03, 0x00, 0x11, 0x22, 0x33, 0x44,
+      0x65, 0x12, 0x34,
+    ]);
+    final rtpUnits = rtp.feedPacket(rtp102, expectedPayloadType: 102);
+    expect(rtpUnits.length, 1);
+    expect(rtpUnits.first.kind, VideoPayloadKind.h264AnnexB);
+    expect(rtpUnits.first.data, [0x00, 0x00, 0x00, 0x01, 0x65, 0x12, 0x34]);
+  });
+
+  test('H264NativeDecoder preserva SPS/PPS/IDR na fila serializada sem descartar bursts', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    const channel = MethodChannel('com.skyfly.l900/video_decoder');
+    final recordedCalls = <int>[];
+    final firstGate = Completer<void>();
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'decodeAnnexB') {
+        final args = call.arguments as Map<dynamic, dynamic>;
+        final bytes = args['data'] as Uint8List;
+        final nalType = bytes[4] & 0x1F;
+        recordedCalls.add(nalType);
+        if (recordedCalls.length == 1) {
+          await firstGate.future;
+        }
+        return Uint8List.fromList([0xFF, 0xD8, nalType, 0xFF, 0xD9]);
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final decoder = H264NativeDecoder();
+    final sps = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00]);
+    final pps = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C]);
+    final idr = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+    final p1 = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01]);
+    final p2 = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x02]);
+    final p3 = Uint8List.fromList([0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x03]);
+
+    final fSps = decoder.decodeAnnexB(sps);
+    final fPps = decoder.decodeAnnexB(pps);
+    final fIdr = decoder.decodeAnnexB(idr);
+    final fP1 = decoder.decodeAnnexB(p1);
+    final fP2 = decoder.decodeAnnexB(p2);
+    final fP3 = decoder.decodeAnnexB(p3);
+
+    firstGate.complete();
+    final results = await Future.wait([fSps, fPps, fIdr, fP1, fP2, fP3]);
+
+    // SPS (7), PPS (8) e IDR (5) são críticos e TODOS devem chegar ao MediaCodec na ordem!
+    expect(recordedCalls, [7, 8, 5, 1]);
+    expect(results[0], isNotNull);
+    expect(results[1], isNotNull);
+    expect(results[2], isNotNull);
+    // Apenas P-frames excedentes na fila foram descartados para limitar latência
+    expect(results[3], isNull);
+    expect(results[4], isNull);
+    expect(results[5], isNotNull);
+    decoder.dispose();
   });
 
   testWidgets('HomeScreen renderiza em tela larga landscape 850x390 sem overflow', (tester) async {

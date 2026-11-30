@@ -62,9 +62,13 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   final JieLiCtpStreamParser _ctpParser = JieLiCtpStreamParser();
   final JieLi2224FragmentReassembler _jieli2224 = JieLi2224FragmentReassembler();
+  final JieLi2224FragmentReassembler _jieli2229 = JieLi2224FragmentReassembler();
+  final Map<int, JieLi2224FragmentReassembler> _genericJieliReassemblers = {};
   final Bl60xFlowVideoReassembler _bl60xReassembler = Bl60xFlowVideoReassembler();
   final H264NativeDecoder _h264Decoder = H264NativeDecoder();
 
+  final Map<int, JieLiTcpVideoClient> _jieliTcpClients = {};
+  JieLiLegacyControlClient? _legacyJieliClient;
   final List<RtspStreamClient> _rtspClients = [];
   final List<HttpMjpegClient> _httpClients = [];
   LeweiTcpClient? _leweiClient;
@@ -106,15 +110,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   bool _savedCurrentSessionWinner = false;
   int? _lockedGenericUdpPort;
 
-  // Estado JieLi CTP
-  int _jieliWidth = 640;
-  int _jieliHeight = 480;
-  int _jieliFps = 25;
-  int _jieliKeepaliveSec = 5;
-  String _jieliAccessVer = '25';
-  int _jieliFormat = 0;
+  // Estado JieLi CTP (`RxDrone 1.0.34`: ver="34", format=1 H.264 ou dev_desc.txt)
+  int _jieliWidth = 1280;
+  int _jieliHeight = 720;
+  int _jieliFps = 30;
+  int _jieliKeepaliveSec = 4;
+  String _jieliAccessVer = '34';
+  int _jieliFormat = 1;
+  int _jieliNetMode = 0; // 0 = TCP (2229/2224/2225), 1 = UDP (2229)
+  bool _jieliUseFixStream = false;
+  bool _jieliAccessAcked = false;
   bool _jieliVideoParamSeen = false;
   bool _jieliStreamRequested = false;
+  Completer<void>? _jieliAccessCompleter;
   int _ctpAttemptIndex = 0;
 
   // Estado FLOW-UFO / BL60x
@@ -244,7 +252,10 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       );
       _emitTelemetry();
 
-      // 5. Loop de envio 20 Hz (50 ms) para controle & keepalive UDP
+      // 5. Inicializa GPS/telemetria FH< (`initGpsInfo` 0x64 + `requestGpsInfo` 0x65) na porta 3456
+      unawaited(_sendFhInitHandshake());
+
+      // 6. Loop de envio 20 Hz (50 ms) para controle & keepalive UDP
       _controlTimer?.cancel();
       _controlTimer = Timer.periodic(
         L900ProtocolConfig.controlLoopInterval,
@@ -399,27 +410,37 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       }
     }
 
-    // 1. Porta JieLi 2224: fragmentos de 20 bytes (<BxHIII4x) ou JPEG completo
-    if (localPort == L900ProtocolConfig.videoUdpPortSecondary ||
+    // 1. Porta JieLi 2229 (HD UDP_MODE `HDGPSManualCtrlActivity`) ou 2224 (20B `libjl_player` / 17B/13B `libav_stream`)
+    if (localPort == L900ProtocolConfig.videoUdpPortTertiary ||
+        localPort == 2229 ||
+        localPort == L900ProtocolConfig.videoUdpPortSecondary ||
         localPort == 2224) {
-      _videoRxCount++;
-      _lastVideoPktAt = DateTime.now();
-      final units = _jieli2224.feedDatagram(data);
+      final is2229 = localPort == 2229;
+      final tag = is2229 ? 'JieLi UDP:2229' : 'JieLi UDP:2224';
+      final reassembler = is2229 ? _jieli2229 : _jieli2224;
+      final units = reassembler.feedDatagram(data, sourceTagPrefix: tag);
       if (units.isNotEmpty) {
+        _videoRxCount++;
+        _lastVideoPktAt = DateTime.now();
         for (final u in units) {
           _deliverVideoUnit(
             u,
             transportKey: 'jieli_ctp_3333',
-            port: 2224,
+            port: localPort,
           );
         }
         return;
       }
-      final rtpUnits = _rtpForPort(2224)
-          .feedPacket(data, sourceTag: 'JieLi UDP:2224');
+      if (reassembler.hasBufferedData) {
+        _videoRxCount++;
+        _lastVideoPktAt = DateTime.now();
+      }
+      final rtpUnits = _rtpForPort(localPort).feedPacket(data, sourceTag: tag);
       if (rtpUnits.isNotEmpty) {
+        _videoRxCount++;
+        _lastVideoPktAt = DateTime.now();
         for (final u in rtpUnits) {
-          _deliverVideoUnit(u, transportKey: 'jieli_ctp_3333', port: 2224);
+          _deliverVideoUnit(u, transportKey: 'jieli_ctp_3333', port: localPort);
         }
         return;
       }
@@ -428,14 +449,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     // 2. Porta JieLi 6666: RTP/JPEG (PT=26), RTP/H.264 (PT=96) ou JPEG completo
     if (localPort == L900ProtocolConfig.videoUdpPortPrimary ||
         localPort == 6666) {
-      _videoRxCount++;
-      _lastVideoPktAt = DateTime.now();
       final units = _rtpForPort(6666)
           .feedPacket(data, sourceTag: 'JieLi UDP:6666');
-      for (final u in units) {
-        _deliverVideoUnit(u, transportKey: 'jieli_ctp_3333', port: 6666);
+      if (units.isNotEmpty) {
+        _videoRxCount++;
+        _lastVideoPktAt = DateTime.now();
+        for (final u in units) {
+          _deliverVideoUnit(u, transportKey: 'jieli_ctp_3333', port: 6666);
+        }
+        return;
       }
-      if (units.isNotEmpty) return;
     }
 
     // 3. Portas 8800/8801 (FLOW-UFO / BL60x 0x93)
@@ -476,7 +499,14 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         localPort == 8800 ||
         localPort == 8801) {
       if (data.length >= 20) {
-        final jUnits = _jieli2224.feedDatagram(data);
+        final genericJieli = _genericJieliReassemblers.putIfAbsent(
+          localPort,
+          () => JieLi2224FragmentReassembler(),
+        );
+        final jUnits = genericJieli.feedDatagram(
+          data,
+          sourceTagPrefix: 'UDP:$localPort',
+        );
         if (jUnits.isNotEmpty) {
           _videoRxCount++;
           _lastVideoPktAt = DateTime.now();
@@ -489,6 +519,10 @@ class L900UdpAdapter implements DroneProtocolAdapter {
             );
           }
           return;
+        }
+        if (genericJieli.hasBufferedData) {
+          _videoRxCount++;
+          _lastVideoPktAt = DateTime.now();
         }
         final rUnits = _rtpForPort(localPort).feedPacket(
           data,
@@ -618,6 +652,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     required int port,
   }) async {
     if (_disposed) return;
+    _lastVideoPktAt = DateTime.now();
 
     if (unit.kind == VideoPayloadKind.jpeg) {
       _onDecodedJpegFrame(
@@ -765,6 +800,8 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _startHttpMjpegProbes();
     } else if (k.startsWith('cooing_')) {
       _startCooingDvJieliUdpHandshake();
+    } else if (k.startsWith('jieli_legacy_')) {
+      _startJieliLegacyClient();
     } else if (k.startsWith('udp_raw_')) {
       _startGenericUdpWakeupProbe(priorityPort: learned.videoPort);
     } else {
@@ -776,15 +813,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   }
 
   Future<void> _connectJieliCtpVideo({
-    String accessVer = '25',
-    int format = 0,
+    String accessVer = '34',
+    int format = 1,
   }) async {
     if (_disposed) return;
     _jieliAccessVer = accessVer;
     _jieliFormat = format;
     _jieliStreamRequested = false;
     _jieliVideoParamSeen = false;
+    _jieliAccessAcked = false;
+    _jieliUseFixStream = false;
 
+    _ctpKeepaliveTimer?.cancel();
+    _ctpKeepaliveTimer = null;
     try {
       await _ctpSocket?.close();
     } catch (_) {}
@@ -804,7 +845,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       }
       _ctpSocket = sock;
       _detectedFamily = 'RxDrone FH< + JieLi CTP:3333';
-      _cameraStatusText = 'Negociando stream JieLi (ver:$accessVer fmt:$format)...';
+      _cameraStatusText = 'Negociando JieLi CTP (ver:$accessVer fmt:$format)...';
       _emitDiagnostics();
 
       sock.listen(
@@ -813,27 +854,70 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         onDone: () => _scheduleJieliReconnect(),
       );
 
+      // 1. APP_ACCESS idêntico ao RxDrone 1.0.34 (`{"errno":0,"op":"PUT","param":{"type":"0","ver":"34"}}`)
+      final accessWaiter = Completer<void>();
+      _jieliAccessCompleter = accessWaiter;
       _sendJieliCtp(
         'APP_ACCESS',
-        '{"op":"PUT","param":{"type":"0","ver":"$accessVer"}}',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'type': '0', 'ver': accessVer},
+        ),
       );
 
-      await Future.delayed(const Duration(milliseconds: 700));
-      if (_disposed || _ctpSocket != sock) return;
-
-      _sendJieliCtp(
-        'DATE_TIME',
-        '{"op":"PUT","param":{"date":"${L900ProtocolConfig.formatJieliDate()}"}}',
-      );
-
-      _sendJieliCtpKeepalive();
-      _sendOpenRtStream();
-
-      _ctpKeepaliveTimer?.cancel();
+      // 2. Inicia HeartbeatTask `{"errno":0}` a cada 4s imediatamente
       _ctpKeepaliveTimer = Timer.periodic(
         Duration(seconds: _jieliKeepaliveSec),
         (_) => _sendJieliCtpKeepalive(),
       );
+
+      // Aguarda resposta APP_ACCESS (ou até 500 ms) + busca `dev_desc.txt` em paralelo
+      final devDescFuture = fetchJieliDeviceDesc(_resolvedDroneIp);
+      await Future.any([
+        accessWaiter.future,
+        Future.delayed(const Duration(milliseconds: 500)),
+      ]);
+      final devDesc = await devDescFuture;
+      if (_disposed || _ctpSocket != sock) return;
+
+      if (devDesc != null) {
+        _jieliFormat = devDesc.videoFormat;
+        _jieliNetMode = devDesc.netMode;
+      }
+
+      // 3. DATE_TIME + VIDEO_DATE + CLOSE_FIX_RT_STREAM(GET status=0) exatamente como CommunicationService & HDGPSManualCtrlActivity
+      _sendJieliCtp(
+        'DATE_TIME',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'date': L900ProtocolConfig.formatJieliDate()},
+        ),
+      );
+      _sendJieliCtp(
+        'VIDEO_DATE',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'dat': '0'},
+        ),
+      );
+      _sendJieliCtp(
+        'CLOSE_FIX_RT_STREAM',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'GET',
+          param: {'status': '0'},
+        ),
+      );
+
+      _sendJieliCtpKeepalive();
+
+      // 4. Abre canais de vídeo TCP (2229, 2224/2225) ANTES de `OPEN_RT_STREAM` (exato `openRTS -> createStream` do RxDrone!)
+      if (_jieliNetMode == 0 || L900ProtocolConfig.activeProfile == L900ProtocolProfile.autoDetect) {
+        _startJieliTcpVideoClients();
+      }
+      await Future.delayed(const Duration(milliseconds: 120));
+      if (_disposed || _ctpSocket != sock) return;
+
+      _sendOpenRtStream();
     } catch (_) {
       if (!_disposed && !_fallbackProbesStarted) {
         _startFallbackCameraProbes();
@@ -846,7 +930,24 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _lastTelemetryRxAt = DateTime.now();
     final msgs = _ctpParser.feed(chunk);
     for (final msg in msgs) {
-      if (msg.topic == 'VIDEO_PARAM') {
+      if (msg.topic == 'APP_ACCESS') {
+        _jieliAccessAcked = true;
+        if (_jieliAccessCompleter != null && !_jieliAccessCompleter!.isCompleted) {
+          _jieliAccessCompleter!.complete();
+        }
+        _cameraStatusText = 'JieLi APP_ACCESS aceito • Abrindo vídeo...';
+      } else if (msg.topic == 'CLOSE_FIX_RT_STREAM') {
+        final st = '${msg.params['status'] ?? ''}';
+        if (st == '1') {
+          _jieliUseFixStream = true;
+          if (_lastVideoPktAt == null) {
+            _sendOpenFixRtStream();
+          }
+        }
+      } else if (msg.topic == 'VIDEO_PARAM' ||
+          msg.topic == 'OPEN_RT_STREAM' ||
+          msg.topic == 'OPEN_FIX_RT_STREAM' ||
+          msg.topic == 'OPEN_PULL_RT_STREAM') {
         final w = int.tryParse('${msg.params['w'] ?? ''}');
         final h = int.tryParse('${msg.params['h'] ?? ''}');
         final fps = int.tryParse('${msg.params['fps'] ?? ''}');
@@ -856,20 +957,22 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         if (fps != null && fps >= 5 && fps <= 120) _jieliFps = fps;
         if (fmt != null && (fmt == 0 || fmt == 1)) _jieliFormat = fmt;
         _jieliVideoParamSeen = true;
-        if (_jieliStreamRequested && _lastVideoPktAt == null) {
+        if (msg.topic == 'VIDEO_PARAM' &&
+            _jieliStreamRequested &&
+            _lastVideoPktAt == null) {
           _sendOpenRtStream();
+        } else if (msg.topic.startsWith('OPEN_')) {
+          _startJieliTcpVideoClients();
         }
       } else if (msg.topic == 'KEEP_ALIVE_INTERVAL') {
-        var ms = int.tryParse('${msg.params['timeout'] ?? ''}') ?? 20000;
+        var ms = int.tryParse('${msg.params['timeout'] ?? ''}') ?? 16000;
         if (ms < 1000) ms *= 1000;
-        _jieliKeepaliveSec = (ms ~/ 4000).clamp(2, 7);
+        _jieliKeepaliveSec = (ms ~/ 4000).clamp(2, 6);
         _ctpKeepaliveTimer?.cancel();
         _ctpKeepaliveTimer = Timer.periodic(
           Duration(seconds: _jieliKeepaliveSec),
           (_) => _sendJieliCtpKeepalive(),
         );
-      } else if (msg.topic == 'APP_ACCESS') {
-        _cameraStatusText = 'JieLi APP_ACCESS aceito • Abrindo vídeo...';
       }
 
       final tel = L900TelemetryParser.parseCtpMessage(msg);
@@ -888,27 +991,63 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   }
 
   void _sendJieliCtpKeepalive() {
+    if (_ctpSocket == null || _disposed) return;
+    // RxDrone `HeartbeatTask` usa `SettingCmd` com `operation == null` -> `{"errno":0}`!
     _sendJieliCtp(
       'CTP_KEEP_ALIVE',
-      _jieliAccessVer == '2' ? '{"op":"PUT","param":{}}' : '{"op":"PUT"}',
+      _jieliAccessVer == '2'
+          ? '{"errno":0,"op":"PUT","param":{}}'
+          : L900ProtocolConfig.buildJieliCtpJson(),
     );
   }
 
   void _sendOpenRtStream() {
+    if (_jieliUseFixStream) {
+      _sendOpenFixRtStream();
+      return;
+    }
     final w = _jieliVideoParamSeen
         ? _jieliWidth
-        : (_hdMode && _ctpAttemptIndex == 2 ? 1280 : 640);
+        : (_hdMode ? 1280 : 640);
     final h = _jieliVideoParamSeen
         ? _jieliHeight
-        : (_hdMode && _ctpAttemptIndex == 2 ? 720 : 480);
-    final camSuffix = _useDownwardCam ? ',"cam":"1"' : '';
+        : (_hdMode ? 720 : 480);
+    final topic = _useDownwardCam ? 'OPEN_PULL_RT_STREAM' : 'OPEN_RT_STREAM';
+    final param = <String, dynamic>{
+      'format': '$_jieliFormat',
+      'w': '$w',
+      'h': '$h',
+      'fps': '$_jieliFps',
+    };
     _sendJieliCtp(
-      'OPEN_RT_STREAM',
-      '{"op":"PUT","param":{"w":"$w","h":"$h","fps":"$_jieliFps","format":"$_jieliFormat"$camSuffix}}',
+      topic,
+      L900ProtocolConfig.buildJieliCtpJson(op: 'PUT', param: param),
     );
     _jieliStreamRequested = true;
     _cameraStatusText =
-        'OPEN_RT_STREAM (${w}x$h@${_jieliFps}fps fmt:$_jieliFormat)';
+        '$topic (${w}x$h@${_jieliFps}fps fmt:$_jieliFormat net:$_jieliNetMode)';
+    _emitDiagnostics();
+  }
+
+  void _sendOpenFixRtStream() {
+    final w = _jieliVideoParamSeen ? _jieliWidth : (_hdMode ? 1280 : 640);
+    final h = _jieliVideoParamSeen ? _jieliHeight : (_hdMode ? 720 : 480);
+    _sendJieliCtp(
+      'OPEN_FIX_RT_STREAM',
+      L900ProtocolConfig.buildJieliCtpJson(
+        op: 'PUT',
+        param: {
+          'format': '$_jieliFormat',
+          'w': '$w',
+          'h': '$h',
+          'fps': '$_jieliFps',
+          'rate': '8000',
+        },
+      ),
+    );
+    _jieliStreamRequested = true;
+    _cameraStatusText =
+        'OPEN_FIX_RT_STREAM (${w}x$h@${_jieliFps}fps fmt:$_jieliFormat)';
     _emitDiagnostics();
   }
 
@@ -924,12 +1063,18 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         DateTime.now().difference(_lastVideoFrameAt!).inSeconds < 4;
     if (hasFreshVideo) return;
 
-    // Queda temporária de stream já descoberto -> reabre rapidamente
+    final hasRecentRawVideo = _decodedFramesCount == 0 &&
+        _lastVideoPktAt != null &&
+        DateTime.now().difference(_lastVideoPktAt!).inSeconds < 4;
+    if (hasRecentRawVideo) return;
+
+    // Queda temporária de stream já descoberto -> reabre sem matar TCP:3333 ativo!
     if (_decodedFramesCount > 0 &&
         _lastVideoFrameAt != null &&
         DateTime.now().difference(_lastVideoFrameAt!).inSeconds >= 5) {
       _cameraStatusText = 'Sinal da câmera interrompido • Reabrindo stream...';
       if (_ctpSocket != null) {
+        _startJieliTcpVideoClients();
         _sendOpenRtStream();
       } else if (_learnedDefault != null) {
         _launchLearnedTransport(_learnedDefault!);
@@ -942,28 +1087,100 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
     _ctpAttemptIndex++;
     if (_ctpAttemptIndex == 1) {
-      // Ativa todas as sondas multi-porta + tenta JieLi ver="2" 640x480
-      _connectJieliCtpVideo(accessVer: '2', format: 0);
+      // Mantém TCP:3333 vivo! Tenta OPEN_FIX_RT_STREAM + ativa todas as sondas multi-porta (2222, 554, 8800...)
+      if (_ctpSocket != null) {
+        _startJieliTcpVideoClients();
+        _sendOpenFixRtStream();
+      }
       if (!_fallbackProbesStarted) {
         _startFallbackCameraProbes();
       }
     } else if (_ctpAttemptIndex == 2) {
-      _connectJieliCtpVideo(accessVer: '20100', format: 0);
+      // Alterna formato H.264 <-> JPEG na mesma conexão CTP se já aceita
+      if (_ctpSocket != null) {
+        _jieliFormat = _jieliFormat == 1 ? 0 : 1;
+        _sendJieliCtp(
+          'CLOSE_FIX_RT_STREAM',
+          L900ProtocolConfig.buildJieliCtpJson(
+            op: 'PUT',
+            param: {'status': '1'},
+          ),
+        );
+        _startJieliTcpVideoClients();
+        _sendOpenRtStream();
+      } else {
+        _connectJieliCtpVideo(accessVer: '34', format: 0);
+      }
     } else if (_ctpAttemptIndex == 3) {
-      _connectJieliCtpVideo(accessVer: '25', format: 1);
+      if (_ctpSocket == null || !_jieliAccessAcked) {
+        _connectJieliCtpVideo(accessVer: '25', format: 0);
+      } else {
+        _jieliWidth = 640;
+        _jieliHeight = 480;
+        _jieliFormat = 0;
+        _sendOpenRtStream();
+      }
     } else {
       _ctpAttemptIndex = 0;
-      _connectJieliCtpVideo(accessVer: '25', format: 0);
+      if (_ctpSocket == null) {
+        _connectJieliCtpVideo(accessVer: '34', format: 1);
+      } else {
+        _jieliFormat = _jieliFormat == 1 ? 0 : 1;
+        _sendOpenRtStream();
+      }
     }
+  }
+
+  void _startJieliTcpVideoClients() {
+    final ports = _useDownwardCam ? const [2229, 2225, 2224] : const [2229, 2224];
+    for (final p in ports) {
+      final existing = _jieliTcpClients[p];
+      if (existing != null && existing.isConnected) continue;
+      existing?.close();
+      final client = JieLiTcpVideoClient(
+        host: _resolvedDroneIp,
+        port: p,
+        onUnit: (u) {
+          _videoRxCount++;
+          _lastVideoPktAt = DateTime.now();
+          _deliverVideoUnit(
+            u,
+            transportKey: 'jieli_ctp_3333',
+            port: p,
+          );
+        },
+        onConnected: (tag) {
+          _detectedFamily = 'RxDrone FH< + $tag';
+          _emitDiagnostics();
+        },
+      );
+      _jieliTcpClients[p] = client;
+      unawaited(client.start());
+    }
+  }
+
+  void _startJieliLegacyClient() {
+    if (_legacyJieliClient != null && _legacyJieliClient!.isConnected) return;
+    _legacyJieliClient?.close();
+    _legacyJieliClient = JieLiLegacyControlClient(
+      host: _resolvedDroneIp,
+      port: L900ProtocolConfig.legacyCtpTcpPort,
+      onConnected: (tag) {
+        _detectedFamily = 'RxDrone FH< + $tag';
+        _emitDiagnostics();
+      },
+    )..start(useRearCamera: _useDownwardCam);
   }
 
   void _startFallbackCameraProbes() {
     if (_fallbackProbesStarted || _disposed) return;
     _fallbackProbesStarted = true;
     _cameraStatusText =
-        'AutoDetect sondando portas (8800/8801/8888/8080/50000/1234/7070/554/8554/7060)...';
+        'AutoDetect sondando portas (2222/2229/8800/8888/8080/554/7070/7060)...';
     _emitDiagnostics();
 
+    _startJieliTcpVideoClients();
+    _startJieliLegacyClient();
     _startFlowBl60xProbe();
     _startGenericUdpWakeupProbe();
     _startCooingDvJieliUdpHandshake();
@@ -1088,20 +1305,30 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
     sock.send(
       L900ProtocolConfig.buildJieliCtpFrame(
-          'CONTROL_MODE', '{"op":"PUT","param":{"state":"1"}}'),
+        'CONTROL_MODE',
+        L900ProtocolConfig.buildJieliCtpJson(op: 'PUT', param: {'state': '1'}),
+      ),
       addr,
       2228,
     );
     sock.send(
       L900ProtocolConfig.buildJieliCtpFrame(
-          'APP_ACCESS', '{"op":"PUT","param":{"type":"1","ver":"1.0"}}'),
+        'APP_ACCESS',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'type': '1', 'ver': '34'},
+        ),
+      ),
       addr,
       2228,
     );
     sock.send(
       L900ProtocolConfig.buildJieliCtpFrame(
         'DATE_TIME',
-        '{"op":"PUT","param":{"date":"${L900ProtocolConfig.formatJieliDate()}"}}',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'date': L900ProtocolConfig.formatJieliDate()},
+        ),
       ),
       addr,
       2228,
@@ -1109,7 +1336,10 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     sock.send(
       L900ProtocolConfig.buildJieliCtpFrame(
         'OPEN_RT_STREAM',
-        '{"op":"PUT","param":{"w":"640","h":"480","fps":"25","format":"0"}}',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'w': '640', 'h': '480', 'fps': '25', 'format': '0'},
+        ),
       ),
       addr,
       2228,
@@ -1124,6 +1354,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _rtspClients.clear();
 
     final endpoints = <(int, String, bool)>[
+      (554, '/livestream/11', false), // RxDrone Hisilicon HD (192.168.100.1)
+      (554, '/livestream/12', false), // RxDrone Hisilicon SD
+      (554, '/264_rt/XXX.hd', false), // RxDrone H.264 RTSP
+      (554, '/264_rt/XXX.sd', false),
+      (554, '/avi_rt/front.hd', false), // RxDrone MJPEG RTSP
       (7070, '/webcam', true), // KY UFO / CooingDV + 7099 heartbeat
       (7070, '/live', true),
       (554, '/live', false),
@@ -1204,6 +1439,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   }
 
   void _stopSecondaryVideoClients({required String exceptTag}) {
+    for (final entry in _jieliTcpClients.entries.toList()) {
+      if (!exceptTag.contains('JieLi TCP:${entry.key}')) {
+        entry.value.close();
+        _jieliTcpClients.remove(entry.key);
+      }
+    }
+    if (!exceptTag.contains('2224') && !exceptTag.contains('Legacy')) {
+      _legacyJieliClient?.close();
+      _legacyJieliClient = null;
+    }
     if (!exceptTag.contains('FLOW-UFO')) {
       _flowProbeTimer?.cancel();
       _flowProbeTimer = null;
@@ -1255,7 +1500,9 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         L900ProtocolConfig.activeProfile == L900ProtocolProfile.cooingDv) {
       _udpListeners[2228]?.send(
         L900ProtocolConfig.buildJieliCtpFrame(
-            'CTP_KEEP_ALIVE', '{"op":"PUT"}'),
+          'CTP_KEEP_ALIVE',
+          L900ProtocolConfig.buildJieliCtpJson(),
+        ),
         InternetAddress(_resolvedDroneIp),
         2228,
       );
@@ -1279,8 +1526,35 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _emitDiagnostics();
   }
 
+  RawDatagramSocket? get _fhControlSocket =>
+      _udpListeners[L900ProtocolConfig.controlUdpPort] ??
+      _udpListeners[3456] ??
+      _controlSocket;
+
+  Future<void> _sendFhInitHandshake() async {
+    final sock = _fhControlSocket;
+    if (sock == null || _disposed) return;
+    final addr = InternetAddress(_resolvedDroneIp);
+    final initPkt = L900ProtocolConfig.buildFhCommandPacket(
+      L900ProtocolConfig.funcPosiInitGps,
+      L900ProtocolConfig.funcDataInitGps,
+    );
+    final reqPkt = L900ProtocolConfig.buildFhCommandPacket(
+      L900ProtocolConfig.funcPosiRequestGps,
+      L900ProtocolConfig.funcDataInitGps,
+    );
+    for (int i = 0; i < 3; i++) {
+      if (_disposed) return;
+      sock.send(initPkt, addr, _activeControlPort);
+      sock.send(reqPkt, addr, _activeControlPort);
+      _txCount += 2;
+      await Future.delayed(const Duration(milliseconds: 50));
+    }
+  }
+
   void _transmitControlTick() {
-    if (_controlSocket == null || _disposed) return;
+    final sock = _fhControlSocket;
+    if (sock == null || _disposed) return;
 
     int toByte(double v) =>
         (128 + (v.clamp(-1.0, 1.0) * 127)).round().clamp(0, 255);
@@ -1296,7 +1570,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         yaw: toByte(_lastInput.yaw),
         flags: _lastInput.headless ? 0x10 : 0x00,
       );
-      _controlSocket?.send(
+      sock.send(
         pkt,
         addr,
         prof == L900ProtocolProfile.lewei5G ? 40000 : _activeControlPort,
@@ -1311,7 +1585,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         yaw: toByte(_lastInput.yaw),
         flags: _lastInput.headless ? 0x10 : 0x00,
       );
-      _controlSocket?.send(pkt, addr, 7099);
+      sock.send(pkt, addr, 7099);
       _txCount++;
     } else {
       final pkt = L900ProtocolConfig.buildFhRockerPacket(
@@ -1320,7 +1594,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         throttle: toByte(_lastInput.throttle),
         yaw: toByte(_lastInput.yaw),
       );
-      _controlSocket?.send(pkt, addr, _activeControlPort);
+      sock.send(pkt, addr, _activeControlPort);
       _txCount++;
     }
 
@@ -1329,11 +1603,12 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   /// Envia um comando GPS `FH<` de 8 bytes repetido 6 vezes (~240ms) como no RxDrone
   Future<void> _sendFhCommandBurst(int funcPosi, int funcData) async {
-    if (_controlSocket == null || _disposed) return;
+    final sock = _fhControlSocket;
+    if (sock == null || _disposed) return;
     final pkt = L900ProtocolConfig.buildFhCommandPacket(funcPosi, funcData);
     final addr = InternetAddress(_resolvedDroneIp);
     for (int i = 0; i < 6; i++) {
-      _controlSocket?.send(pkt, addr, _activeControlPort);
+      sock.send(pkt, addr, _activeControlPort);
       _txCount++;
       await Future.delayed(const Duration(milliseconds: 40));
     }
@@ -1379,7 +1654,10 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         _ctpSocket?.add(
           L900ProtocolConfig.buildJieliCtpFrame(
             'CLOSE_RT_STREAM',
-            '{"op":"PUT","param":{"status":"1"}}',
+            L900ProtocolConfig.buildJieliCtpJson(
+              op: 'PUT',
+              param: {'status': '1'},
+            ),
           ),
         );
       } catch (_) {}
@@ -1388,6 +1666,14 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       } catch (_) {}
       _ctpSocket = null;
     }
+
+    for (final c in _jieliTcpClients.values) {
+      await c.close();
+    }
+    _jieliTcpClients.clear();
+
+    await _legacyJieliClient?.close();
+    _legacyJieliClient = null;
 
     for (final c in _rtspClients) {
       await c.close();
@@ -1414,6 +1700,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _portRtpReassemblers.clear();
 
     _jieli2224.reset();
+    _jieli2229.reset();
+    for (final r in _genericJieliReassemblers.values) {
+      r.reset();
+    }
+    _genericJieliReassemblers.clear();
     _bl60xReassembler.reset();
     _ctpParser.clear();
     await _h264Decoder.reset();
@@ -1607,14 +1898,20 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> capturePhoto() async {
-    _sendJieliCtp('PHOTO_CTRL', '{"op":"PUT"}');
+    _sendJieliCtp(
+      'PHOTO_CTRL',
+      L900ProtocolConfig.buildJieliCtpJson(op: 'PUT'),
+    );
   }
 
   @override
   Future<void> toggleVideoRecording(bool start) async {
     _sendJieliCtp(
       'VIDEO_CTRL',
-      '{"op":"PUT","param":{"status":"${start ? 1 : 0}"}}',
+      L900ProtocolConfig.buildJieliCtpJson(
+        op: 'PUT',
+        param: {'status': start ? '1' : '0'},
+      ),
     );
     _telemetry = _telemetry.copyWith(isRecording: start);
     _emitTelemetry();
@@ -1632,16 +1929,33 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _bl60xCamIdx = useDownwardCamera ? 1 : 0;
 
     if (_ctpSocket != null) {
+      final closeTopic =
+          useDownwardCamera ? 'CLOSE_RT_STREAM' : 'CLOSE_PULL_RT_STREAM';
+      _sendJieliCtp(
+        closeTopic,
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'status': '1'},
+        ),
+      );
+      await Future.delayed(const Duration(milliseconds: 100));
+      if (_disposed) return;
+      _startJieliTcpVideoClients();
       _sendOpenRtStream();
     }
 
+    _legacyJieliClient?.switchCamera(useDownwardCamera);
+
     final camByte = useDownwardCamera ? 0x02 : 0x01;
     final addr = InternetAddress(_resolvedDroneIp);
-    _controlSocket?.send([0x06, camByte], addr, 7099);
+    _fhControlSocket?.send([0x06, camByte], addr, 7099);
     _udpListeners[2228]?.send(
       L900ProtocolConfig.buildJieliCtpFrame(
         'SWITCH_CAMERA',
-        '{"op":"PUT","param":{"cam":"$camByte"}}',
+        L900ProtocolConfig.buildJieliCtpJson(
+          op: 'PUT',
+          param: {'cam': '$camByte'},
+        ),
       ),
       addr,
       2228,

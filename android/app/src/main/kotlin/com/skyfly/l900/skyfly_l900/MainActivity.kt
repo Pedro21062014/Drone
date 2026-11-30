@@ -493,26 +493,27 @@ private class AndroidAnnexBDecoder {
         val nv21 = ByteArray(ySize + ySize / 2)
 
         // Copia plano Y respeitando rowStride
-        val yBuf = yPlane.buffer
+        val yBuf = yPlane.buffer.duplicate().apply { clear() }
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
         var dstPos = 0
         for (row in 0 until height) {
             val rowOffset = row * yRowStride
-            if (yPixelStride == 1) {
+            if (yPixelStride == 1 && rowOffset + width <= yBuf.limit()) {
                 yBuf.position(rowOffset)
                 yBuf.get(nv21, dstPos, width)
                 dstPos += width
             } else {
                 for (col in 0 until width) {
-                    nv21[dstPos++] = yBuf.get(rowOffset + col * yPixelStride)
+                    val idx = rowOffset + col * yPixelStride
+                    nv21[dstPos++] = if (idx < yBuf.limit()) yBuf.get(idx) else 0
                 }
             }
         }
 
         // Copia planos V e U intercalados (NV21 = VU)
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
+        val uBuf = uPlane.buffer.duplicate().apply { clear() }
+        val vBuf = vPlane.buffer.duplicate().apply { clear() }
         val uRowStride = uPlane.rowStride
         val vRowStride = vPlane.rowStride
         val uPixelStride = uPlane.pixelStride
@@ -524,8 +525,10 @@ private class AndroidAnnexBDecoder {
             val uRowOffset = row * uRowStride
             val vRowOffset = row * vRowStride
             for (col in 0 until chromaWidth) {
-                nv21[dstPos++] = vBuf.get(vRowOffset + col * vPixelStride)
-                nv21[dstPos++] = uBuf.get(uRowOffset + col * uPixelStride)
+                val vIdx = vRowOffset + col * vPixelStride
+                val uIdx = uRowOffset + col * uPixelStride
+                nv21[dstPos++] = if (vIdx < vBuf.limit()) vBuf.get(vIdx) else 128.toByte()
+                nv21[dstPos++] = if (uIdx < uBuf.limit()) uBuf.get(uIdx) else 128.toByte()
             }
         }
 
