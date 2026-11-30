@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-android-apk:
     name: Build Android APK
@@ -22,7 +25,6 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.27.x'
           channel: 'stable'
           cache: true
 
@@ -51,7 +53,6 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.27.x'
           channel: 'stable'
           cache: true
 
@@ -73,3 +74,33 @@ jobs:
         with:
           name: SkyFly-L900-iOS-IPA
           path: build/ios/ipa/SkyFly-L900-iOS.ipa
+
+  create-release:
+    name: Create GitHub Release (APK + IPA)
+    needs: [ build-android-apk, build-ios-ipa ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: SkyFly-L900-Android-APK
+          path: release-assets
+
+      - name: Download iOS IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: SkyFly-L900-iOS-IPA
+          path: release-assets
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: SkyFly L900 v1.0.${{ github.run_number }} (APK + IPA)
+          body: |
+            Build automático do **SkyFly L900** (LYZRC L900 / L900 Pro):
+            - `app-release.apk` — Android
+            - `SkyFly-L900-iOS.ipa` — iPhone/iPad (Sideloadly / AltStore / Xcode)
+          files: |
+            release-assets/app-release.apk
+            release-assets/SkyFly-L900-iOS.ipa
