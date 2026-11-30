@@ -1278,4 +1278,117 @@ void main() {
     });
     ctrl.dispose();
   });
+
+  test('Mídia salva (foto e vídeo) sobrevive ao fechar/reabrir o app e à perda de SharedPreferences', () async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('skyfly_media_persist_');
+    try {
+      final ctrl1 = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrl1.setConnectionMode(DroneConnectionMode.simulator);
+      await ctrl1.capturePhoto();
+      await ctrl1.toggleRecording();
+      await Future.delayed(const Duration(milliseconds: 30));
+      await ctrl1.toggleRecording();
+
+      final savedIds = ctrl1.mediaItems
+          .where((m) => !m.id.startsWith('demo_'))
+          .map((m) => m.id)
+          .toList();
+      expect(savedIds.length, 2);
+      final photoItem = ctrl1.mediaItems.firstWhere((m) => m.type == MediaType.photo);
+      final videoItem = ctrl1.mediaItems.firstWhere((m) => m.type == MediaType.video);
+      expect(photoItem.filePath, isNotNull);
+      expect(File(photoItem.filePath!).existsSync(), isTrue);
+      expect(videoItem.filePath, isNotNull);
+      expect(Directory(videoItem.filePath!).existsSync(), isTrue);
+      ctrl1.dispose();
+
+      // Simula fechar e reabrir o app — inclusive limpando SharedPreferences
+      // (pior caso: NSUserDefaults não sincronizou ou container mudou)
+      SharedPreferences.setMockInitialValues({});
+      final ctrl2 = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrl2.refreshMediaAlbum();
+
+      for (final id in savedIds) {
+        expect(ctrl2.mediaItems.any((m) => m.id == id), isTrue);
+      }
+      final reloadedPhoto = ctrl2.mediaItems.firstWhere((m) => m.id == photoItem.id);
+      final reloadedVideo = ctrl2.mediaItems.firstWhere((m) => m.id == videoItem.id);
+      expect(File(reloadedPhoto.filePath!).existsSync(), isTrue);
+      expect(Directory(reloadedVideo.filePath!).existsSync(), isTrue);
+      ctrl2.dispose();
+    } finally {
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+    }
+  });
+
+  testWidgets('HUD permite remover linhas da grade e contornos verdes e persiste ao reabrir', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late DroneController ctrl;
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('skyfly_lines_test_');
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmpDir);
+      await OfflineMapCacheManager.instance.ensureInitialized();
+      ctrl = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrl.setConnectionMode(DroneConnectionMode.simulator);
+      await ctrl.connect();
+    });
+    await tester.binding.setSurfaceSize(const Size(850, 390));
+    addTearDown(() async {
+      await tester.binding.setSurfaceSize(null);
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      await tester.runAsync(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+    });
+
+    // Padrão limpo: linhas da grade desligadas por padrão
+    expect(ctrl.settings.showGridlines, isFalse);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrl,
+        child: const MaterialApp(home: FlightHudScreen()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Botão rápido de grade no HUD alterna mostrar/ocultar
+    expect(find.byIcon(Icons.grid_off), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.grid_off));
+    await tester.pump();
+    expect(ctrl.settings.showGridlines, isTrue);
+    expect(find.byIcon(Icons.grid_on), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.grid_on));
+    await tester.pump();
+    expect(ctrl.settings.showGridlines, isFalse);
+
+    // Botão "Ocultar" na pílula verde desativa os contornos de detecção
+    expect(find.text('Ocultar'), findsOneWidget);
+    await tester.tap(find.text('Ocultar'));
+    await tester.pump();
+    expect(ctrl.bodyDetectionEnabled, isFalse);
+    expect(ctrl.detectedBodies, isEmpty);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    await tester.runAsync(() async {
+      await ctrl.disconnect();
+    });
+    ctrl.dispose();
+
+    // Nova instância do controlador carrega a preferência salva
+    late DroneController ctrl2;
+    await tester.runAsync(() async {
+      ctrl2 = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrl2.refreshMediaAlbum();
+    });
+    expect(ctrl2.settings.showGridlines, isFalse);
+    expect(ctrl2.bodyDetectionEnabled, isFalse);
+    ctrl2.dispose();
+  });
 }

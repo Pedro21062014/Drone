@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import '../models/drone_telemetry.dart';
@@ -18,7 +19,7 @@ import 'smart_battery_rth_manager.dart';
 import 'storage_manager.dart';
 import 'visual_body_tracker.dart';
 
-class DroneController extends ChangeNotifier {
+class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   final SmartBatteryRTHManager _batteryManager = SmartBatteryRTHManager();
   final StorageManager _storage = StorageManager();
 
@@ -79,6 +80,8 @@ class DroneController extends ChangeNotifier {
   List<FlightLogEntry> _flightLogs = [];
   List<FlightRecordSummary> _flightRecords = [];
   List<CapturedMediaItem> _mediaItems = [];
+  Future<void>? _storageInitFuture;
+  Future<void> _frameWriteChain = Future.value();
   LatLng? _lastKnownDroneLatLng;
   LatLng? _userLocation;
   bool _locationPermissionGranted = false;
@@ -143,8 +146,77 @@ class DroneController extends ChangeNotifier {
   LatLng? get userLocation => _userLocation;
   bool get locationPermissionGranted => _locationPermissionGranted;
 
-  DroneController() {
-    _initStorage();
+  DroneController({Directory? overrideStorageDirForTest}) {
+    if (overrideStorageDirForTest != null) {
+      _storage.setOverrideDocsDirForTest(overrideStorageDirForTest);
+    }
+    try {
+      WidgetsBinding.instance.addObserver(this);
+    } catch (_) {}
+    _storageInitFuture = _initStorage();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) {
+      unawaited(persistStateForLifecycle());
+    }
+  }
+
+  Future<void> persistStateForLifecycle() async {
+    try {
+      await _frameWriteChain;
+      if (_isRecordingLocal && _activeRecordingId != null) {
+        _syncActiveRecordingEntry();
+      }
+      await _storage.saveMedia(_mediaItems);
+      await _storage.saveSettings(_settings);
+      await _storage.saveBodyDetectionEnabled(_bodyDetectionEnabled);
+    } catch (_) {}
+  }
+
+  Future<void> refreshMediaAlbum() async {
+    await (_storageInitFuture ?? Future.value());
+    try {
+      final loaded = await _storage.loadMedia();
+      if (_disposed) return;
+      _mediaItems = _mergeMediaLists(_mediaItems, loaded);
+      _safeNotify();
+    } catch (_) {}
+  }
+
+  List<CapturedMediaItem> _mergeMediaLists(
+    List<CapturedMediaItem> primary,
+    List<CapturedMediaItem> secondary,
+  ) {
+    final map = <String, CapturedMediaItem>{};
+    final order = <String>[];
+    for (final m in primary) {
+      map[m.id] = m;
+      order.add(m.id);
+    }
+    for (final m in secondary) {
+      if (!map.containsKey(m.id)) {
+        map[m.id] = m;
+        order.add(m.id);
+      } else {
+        final cur = map[m.id]!;
+        map[m.id] = cur.copyWith(
+          isFavorite: cur.isFavorite || m.isFavorite,
+          filePath: (cur.filePath != null && cur.filePath!.isNotEmpty)
+              ? cur.filePath
+              : m.filePath,
+          durationSeconds: m.durationSeconds > cur.durationSeconds
+              ? m.durationSeconds
+              : cur.durationSeconds,
+          frameCount: m.frameCount > cur.frameCount ? m.frameCount : cur.frameCount,
+        );
+      }
+    }
+    return order.map((id) => map[id]!).toList();
   }
 
   /// Solicita permissão real de localização GPS (Android/iOS) e centraliza
@@ -199,14 +271,37 @@ class DroneController extends ChangeNotifier {
 
   Future<void> _initStorage() async {
     unawaited(OfflineMapCacheManager.instance.ensureInitialized());
-    _flightLogs = await _storage.loadFlightLogs();
-    _flightRecords = await _storage.loadFlightRecords();
-    _mediaItems = await _storage.loadMedia();
-    final lastLoc = await _storage.loadLastKnownDroneLocation();
+    try {
+      _flightLogs = await _storage.loadFlightLogs();
+    } catch (_) {}
+    try {
+      _flightRecords = await _storage.loadFlightRecords();
+    } catch (_) {}
+    try {
+      final loadedMedia = await _storage.loadMedia();
+      if (!_disposed) {
+        _mediaItems = _mergeMediaLists(_mediaItems, loadedMedia);
+      }
+    } catch (_) {}
+    try {
+      final loadedSettings = await _storage.loadSettings();
+      if (!_disposed) {
+        _settings = loadedSettings;
+      }
+    } catch (_) {}
+    try {
+      final bodyDetect = await _storage.loadBodyDetectionEnabled();
+      if (!_disposed) {
+        _bodyDetectionEnabled = bodyDetect;
+      }
+    } catch (_) {}
+    try {
+      final lastLoc = await _storage.loadLastKnownDroneLocation();
+      if (!_disposed && lastLoc != null) {
+        _lastKnownDroneLatLng = LatLng(lastLoc[0], lastLoc[1]);
+      }
+    } catch (_) {}
     if (_disposed) return;
-    if (lastLoc != null) {
-      _lastKnownDroneLatLng = LatLng(lastLoc[0], lastLoc[1]);
-    }
     _safeNotify();
   }
 
@@ -327,7 +422,7 @@ class DroneController extends ChangeNotifier {
     await _saveFlightLogIfNeeded();
     await _finalizeFlightRecord(endReason: 'manual_disconnect');
     await _adapter.disconnect();
-    notifyListeners();
+    _safeNotify();
   }
 
   void _onAdapterEvent(DroneEventMessage evt) {
@@ -353,9 +448,11 @@ class DroneController extends ChangeNotifier {
           now.difference(_lastSavedClipFrameAt!).inMilliseconds >= 40) {
         _lastSavedClipFrameAt = now;
         _recordedFrameCount++;
-        final seq = _recordedFrameCount.toString().padLeft(6, '0');
-        final file = File('$_activeRecordingDir/frame_$seq.jpg');
-        unawaited(file.writeAsBytes(frame).catchError((_) => file));
+        final seq = _recordedFrameCount;
+        final dirPath = _activeRecordingDir!;
+        _frameWriteChain = _frameWriteChain.then(
+          (_) => _storage.saveRecordingFrame(dirPath, seq, frame),
+        );
       }
     }
     if (_bodyDetectionEnabled &&
@@ -811,6 +908,7 @@ class DroneController extends ChangeNotifier {
     } else {
       _syncSimulatorBodyLoop();
     }
+    unawaited(_storage.saveBodyDetectionEnabled(enabled));
     notifyListeners();
   }
 
@@ -945,10 +1043,11 @@ class DroneController extends ChangeNotifier {
   Future<void> startWaypointsMission() => _adapter.startWaypoints(_waypoints);
   Future<void> pauseWaypointsMission() => _adapter.pauseWaypoints();
 
-  // Câmera & Álbum (gravação real de quadros da câmera em disco)
+  // Câmera & Álbum (gravação real de quadros da câmera em disco com persistência dupla)
   Future<void> capturePhoto() => _capturePhotoLocal(sendToDrone: true);
 
   Future<void> _capturePhotoLocal({required bool sendToDrone}) async {
+    await (_storageInitFuture ?? Future.value());
     if (sendToDrone) {
       await _adapter.capturePhoto();
     }
@@ -978,10 +1077,41 @@ class DroneController extends ChangeNotifier {
     );
     _mediaItems.insert(0, item);
     await _storage.saveMedia(_mediaItems);
-    notifyListeners();
+    _safeNotify();
+  }
+
+  void _syncActiveRecordingEntry() {
+    final id = _activeRecordingId;
+    if (id == null) return;
+    final dur = _recordingStartedAt != null
+        ? DateTime.now().difference(_recordingStartedAt!).inSeconds.clamp(1, 36000)
+        : 1;
+    final idx = _mediaItems.indexWhere((m) => m.id == id);
+    if (idx >= 0) {
+      _mediaItems[idx] = _mediaItems[idx].copyWith(
+        durationSeconds: dur,
+        filePath: _activeRecordingDir ?? _mediaItems[idx].filePath,
+        frameCount: _recordedFrameCount,
+      );
+    } else {
+      _mediaItems.insert(
+        0,
+        CapturedMediaItem(
+          id: id,
+          title: 'L900_VID_${_mediaItems.length + 1}.CLIP',
+          type: MediaType.video,
+          createdAt: _recordingStartedAt ?? DateTime.now(),
+          durationSeconds: dur,
+          resolution: _settings.hdVideoDefinition ? '1080p 60' : '720p 30',
+          filePath: _activeRecordingDir,
+          frameCount: _recordedFrameCount,
+        ),
+      );
+    }
   }
 
   Future<void> toggleRecording({bool sendToDrone = true}) async {
+    await (_storageInitFuture ?? Future.value());
     final starting = !_isRecordingLocal;
     if (sendToDrone) {
       await _adapter.toggleVideoRecording(starting);
@@ -999,78 +1129,80 @@ class DroneController extends ChangeNotifier {
 
       if (_latestVideoFrame != null && _activeRecordingDir != null) {
         _recordedFrameCount = 1;
-        final firstFile = File('$_activeRecordingDir/frame_000001.jpg');
-        unawaited(firstFile
-            .writeAsBytes(_latestVideoFrame!)
-            .catchError((_) => firstFile));
+        final dirPath = _activeRecordingDir!;
+        final firstBytes = _latestVideoFrame!;
+        _frameWriteChain = _frameWriteChain.then(
+          (_) => _storage.saveRecordingFrame(dirPath, 1, firstBytes),
+        );
       } else if (_connectionMode == DroneConnectionMode.simulator &&
           _activeRecordingDir != null) {
         try {
           final data =
               await rootBundle.load('assets/images/sim_aerial_scene.jpg');
           _recordedFrameCount = 1;
-          final firstFile = File('$_activeRecordingDir/frame_000001.jpg');
-          await firstFile.writeAsBytes(data.buffer.asUint8List());
+          final dirPath = _activeRecordingDir!;
+          await _storage.saveRecordingFrame(
+            dirPath,
+            1,
+            data.buffer.asUint8List(),
+          );
         } catch (_) {}
       }
+
+      // Registra imediatamente no álbum e persiste para proteger contra encerramento brusco
+      _syncActiveRecordingEntry();
+      await _storage.saveMedia(_mediaItems);
 
       _recordingTimer?.cancel();
       _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
         if (!_isRecordingLocal || _recordingStartedAt == null) return;
         _activeRecordingSeconds =
             DateTime.now().difference(_recordingStartedAt!).inSeconds;
-        notifyListeners();
+        if (_activeRecordingSeconds % 3 == 0) {
+          _syncActiveRecordingEntry();
+          unawaited(_storage.saveMedia(_mediaItems));
+        }
+        _safeNotify();
       });
     } else {
       await _finalizeRecording();
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> _finalizeRecording() async {
     _recordingTimer?.cancel();
     _recordingTimer = null;
-    final dur = _recordingStartedAt != null
-        ? DateTime.now().difference(_recordingStartedAt!).inSeconds.clamp(1, 36000)
-        : 1;
-    final id =
-        _activeRecordingId ?? DateTime.now().millisecondsSinceEpoch.toString();
-    final item = CapturedMediaItem(
-      id: id,
-      title: 'L900_VID_${_mediaItems.length + 1}.CLIP',
-      type: MediaType.video,
-      createdAt: DateTime.now(),
-      durationSeconds: dur,
-      resolution: _settings.hdVideoDefinition ? '1080p 60' : '720p 30',
-      filePath: _activeRecordingDir,
-      frameCount: _recordedFrameCount,
-    );
+    try {
+      await _frameWriteChain;
+    } catch (_) {}
+    _syncActiveRecordingEntry();
     _isRecordingLocal = false;
     _recordingStartedAt = null;
     _activeRecordingSeconds = 0;
     _activeRecordingDir = null;
     _activeRecordingId = null;
     _recordedFrameCount = 0;
-
-    _mediaItems.insert(0, item);
     await _storage.saveMedia(_mediaItems);
   }
 
   Future<void> toggleMediaFavorite(String id) async {
+    await (_storageInitFuture ?? Future.value());
     _mediaItems = _mediaItems
         .map((m) => m.id == id ? m.copyWith(isFavorite: !m.isFavorite) : m)
         .toList();
     await _storage.saveMedia(_mediaItems);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> deleteMedia(String id) async {
+    await (_storageInitFuture ?? Future.value());
     final idx = _mediaItems.indexWhere((m) => m.id == id);
     if (idx != -1) {
       await _storage.deleteMediaFiles(_mediaItems[idx]);
       _mediaItems.removeAt(idx);
       await _storage.saveMedia(_mediaItems);
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -1085,6 +1217,7 @@ class DroneController extends ChangeNotifier {
     } else if (_adapter is L900UdpAdapter) {
       (_adapter as L900UdpAdapter).updateHdPreference(next.hdVideoDefinition);
     }
+    unawaited(_storage.saveSettings(next));
     notifyListeners();
   }
 
@@ -1097,6 +1230,9 @@ class DroneController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    try {
+      WidgetsBinding.instance.removeObserver(this);
+    } catch (_) {}
     _controlLoopTimer?.cancel();
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();

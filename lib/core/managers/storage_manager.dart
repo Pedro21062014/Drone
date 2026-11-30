@@ -5,15 +5,19 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/flight_log.dart';
 import '../models/flight_record.dart';
+import '../models/flight_settings.dart';
 import '../protocol/l900_protocol_config.dart';
 
 class StorageManager {
   static const _logsKey = 'skyfly_flight_logs_v1';
   static const _recordsKey = 'skyfly_flight_record_summaries_v1';
   static const _mediaKey = 'skyfly_captured_media_v1';
+  static const _mediaSeededKey = 'skyfly_media_seeded_v1';
   static const _lastLatKey = 'skyfly_last_drone_lat';
   static const _lastLngKey = 'skyfly_last_drone_lng';
   static const _learnedEndpointKey = 'skyfly_learned_drone_endpoint_v1';
+  static const _settingsKey = 'skyfly_flight_settings_v1';
+  static const _bodyDetectKey = 'skyfly_body_detection_enabled_v1';
 
   Directory? _overrideDocsDirForTest;
 
@@ -36,37 +40,237 @@ class StorageManager {
   }
 
   Future<List<FlightLogEntry>> loadFlightLogs() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getStringList(_logsKey) ?? [];
-    return raw
-        .map((e) => FlightLogEntry.fromJson(jsonDecode(e) as Map<String, dynamic>))
-        .toList();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getStringList(_logsKey) ?? [];
+      final out = <FlightLogEntry>[];
+      for (final e in raw) {
+        try {
+          final decoded = jsonDecode(e);
+          if (decoded is Map<String, dynamic>) {
+            out.add(FlightLogEntry.fromJson(decoded));
+          }
+        } catch (_) {}
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
   }
 
   Future<void> addFlightLog(FlightLogEntry entry) async {
-    final prefs = await SharedPreferences.getInstance();
-    final logs = await loadFlightLogs();
-    logs.insert(0, entry);
-    await prefs.setStringList(
-      _logsKey,
-      logs.take(50).map((e) => jsonEncode(e.toJson())).toList(),
-    );
-    await prefs.setDouble(_lastLatKey, entry.lastLatitude);
-    await prefs.setDouble(_lastLngKey, entry.lastLongitude);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final logs = await loadFlightLogs();
+      logs.insert(0, entry);
+      await prefs.setStringList(
+        _logsKey,
+        logs.take(50).map((e) => jsonEncode(e.toJson())).toList(),
+      );
+      await prefs.setDouble(_lastLatKey, entry.lastLatitude);
+      await prefs.setDouble(_lastLngKey, entry.lastLongitude);
+    } catch (_) {}
   }
 
   Future<List<double>?> loadLastKnownDroneLocation() async {
-    final prefs = await SharedPreferences.getInstance();
-    final lat = prefs.getDouble(_lastLatKey);
-    final lng = prefs.getDouble(_lastLngKey);
-    if (lat == null || lng == null) return null;
-    return [lat, lng];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final lat = prefs.getDouble(_lastLatKey);
+      final lng = prefs.getDouble(_lastLngKey);
+      if (lat == null || lng == null) return null;
+      return [lat, lng];
+    } catch (_) {
+      return null;
+    }
   }
 
+  Future<FlightSettings> loadSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_settingsKey);
+      if (raw == null || raw.isEmpty) return const FlightSettings();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return FlightSettings.fromJson(decoded);
+      }
+    } catch (_) {}
+    return const FlightSettings();
+  }
+
+  Future<void> saveSettings(FlightSettings settings) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_settingsKey, jsonEncode(settings.toJson()));
+    } catch (_) {}
+  }
+
+  Future<bool> loadBodyDetectionEnabled() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool(_bodyDetectKey) ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> saveBodyDetectionEnabled(bool enabled) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_bodyDetectKey, enabled);
+    } catch (_) {}
+  }
+
+  /// Carrega o álbum combinando o manifesto em disco (`Documents/skyfly_media/media_index.json`),
+  /// o `SharedPreferences` e varredura direta de arquivos em `skyfly_media/` (recuperando
+  /// automaticamente caminhos de sandbox movidos no iOS ou clipes após encerramento brusco).
   Future<List<CapturedMediaItem>> loadMedia() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getStringList(_mediaKey) ?? [];
-    if (raw.isEmpty) {
+    final mediaRoot = await _ensureMediaRootDir();
+    final prefs = await _safePrefs();
+
+    final byId = <String, CapturedMediaItem>{};
+    final order = <String>[];
+
+    void ingest(CapturedMediaItem item) {
+      if (!byId.containsKey(item.id)) {
+        order.add(item.id);
+        byId[item.id] = item;
+      } else {
+        final cur = byId[item.id]!;
+        byId[item.id] = cur.copyWith(
+          isFavorite: cur.isFavorite || item.isFavorite,
+          filePath: (cur.filePath != null && cur.filePath!.isNotEmpty)
+              ? cur.filePath
+              : item.filePath,
+          durationSeconds: item.durationSeconds > cur.durationSeconds
+              ? item.durationSeconds
+              : cur.durationSeconds,
+          frameCount:
+              item.frameCount > cur.frameCount ? item.frameCount : cur.frameCount,
+        );
+      }
+    }
+
+    // 1. Lê manifesto persistente em disco (flushed) — fonte principal contra kill do app
+    if (mediaRoot != null) {
+      final indexFile = File('${mediaRoot.path}/media_index.json');
+      if (await indexFile.exists()) {
+        try {
+          final decoded = jsonDecode(await indexFile.readAsString());
+          if (decoded is List) {
+            for (final raw in decoded) {
+              if (raw is Map<String, dynamic>) {
+                try {
+                  ingest(CapturedMediaItem.fromJson(raw));
+                } catch (_) {}
+              } else if (raw is Map) {
+                try {
+                  ingest(
+                    CapturedMediaItem.fromJson(Map<String, dynamic>.from(raw)),
+                  );
+                } catch (_) {}
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    // 2. Lê SharedPreferences (mescla itens caso algum ainda só esteja lá)
+    if (prefs != null) {
+      final rawList = prefs.getStringList(_mediaKey) ?? [];
+      for (final raw in rawList) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            ingest(CapturedMediaItem.fromJson(decoded));
+          }
+        } catch (_) {}
+      }
+    }
+
+    // 3. Cura caminhos absolutos antigos (ex.: UUID de sandbox iOS mudou após update/reinstalação)
+    if (mediaRoot != null) {
+      for (final id in order) {
+        final item = byId[id]!;
+        final p = item.filePath;
+        if (item.type == MediaType.photo) {
+          final currentExists =
+              p != null && p.isNotEmpty && await File(p).exists();
+          if (!currentExists) {
+            final fallback = File('${mediaRoot.path}/photo_$id.jpg');
+            if (await fallback.exists()) {
+              byId[id] = item.copyWith(filePath: fallback.path);
+            }
+          }
+        } else {
+          final currentExists =
+              p != null && p.isNotEmpty && await Directory(p).exists();
+          if (!currentExists) {
+            final fallback = Directory('${mediaRoot.path}/clip_$id');
+            if (await fallback.exists()) {
+              byId[id] = item.copyWith(filePath: fallback.path);
+            }
+          }
+        }
+      }
+
+      // 4. Varredura física da pasta skyfly_media/ para resgatar fotos/clipes órfãos
+      try {
+        final entries = await mediaRoot.list().toList();
+        final recovered = <CapturedMediaItem>[];
+        for (final ent in entries) {
+          final name = ent.path.split(Platform.pathSeparator).last;
+          if (ent is File &&
+              name.startsWith('photo_') &&
+              name.endsWith('.jpg')) {
+            final id = name.substring(6, name.length - 4);
+            if (id.isNotEmpty && !byId.containsKey(id)) {
+              final stat = await ent.stat();
+              recovered.add(CapturedMediaItem(
+                id: id,
+                title: 'L900_IMG_$id.JPG',
+                type: MediaType.photo,
+                createdAt: stat.modified,
+                resolution: '1080p',
+                filePath: ent.path,
+              ));
+            }
+          } else if (ent is Directory && name.startsWith('clip_')) {
+            final id = name.substring(5);
+            if (id.isNotEmpty && !byId.containsKey(id)) {
+              final frames = await ent
+                  .list()
+                  .where((f) => f is File && f.path.endsWith('.jpg'))
+                  .toList();
+              if (frames.isNotEmpty) {
+                final stat = await ent.stat();
+                recovered.add(CapturedMediaItem(
+                  id: id,
+                  title: 'L900_VID_$id.CLIP',
+                  type: MediaType.video,
+                  createdAt: stat.modified,
+                  durationSeconds: (frames.length / 10).ceil().clamp(1, 36000),
+                  resolution: '1080p',
+                  filePath: ent.path,
+                  frameCount: frames.length,
+                ));
+              }
+            }
+          }
+        }
+        recovered.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        for (final r in recovered) {
+          order.insert(0, r.id);
+          byId[r.id] = r;
+        }
+      } catch (_) {}
+    }
+
+    final merged = order.map((id) => byId[id]!).toList();
+
+    // 5. Seed inicial apenas em instalação virgem (nunca sobrescreve mídia real ou exclusão explícita)
+    final alreadySeeded = await _isMediaSeeded(prefs, mediaRoot);
+    if (merged.isEmpty && !alreadySeeded) {
       final demo = [
         CapturedMediaItem(
           id: 'demo_1',
@@ -88,17 +292,59 @@ class StorageManager {
       await saveMedia(demo);
       return demo;
     }
-    return raw
-        .map((e) => CapturedMediaItem.fromJson(jsonDecode(e) as Map<String, dynamic>))
-        .toList();
+
+    if (merged.isNotEmpty) {
+      await saveMedia(merged);
+    }
+    return merged;
+  }
+
+  Future<SharedPreferences?> _safePrefs() async {
+    try {
+      return await SharedPreferences.getInstance();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _isMediaSeeded(
+    SharedPreferences? prefs,
+    Directory? mediaRoot,
+  ) async {
+    if (prefs?.getBool(_mediaSeededKey) == true) return true;
+    if (mediaRoot != null) {
+      final flag = File('${mediaRoot.path}/media_seeded.flag');
+      if (await flag.exists()) return true;
+    }
+    return false;
   }
 
   Future<void> saveMedia(List<CapturedMediaItem> items) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      _mediaKey,
-      items.map((e) => jsonEncode(e.toJson())).toList(),
-    );
+    try {
+      final prefs = await _safePrefs();
+      if (prefs != null) {
+        await prefs.setStringList(
+          _mediaKey,
+          items.map((e) => jsonEncode(e.toJson())).toList(),
+        );
+        await prefs.setBool(_mediaSeededKey, true);
+      }
+    } catch (_) {}
+
+    try {
+      final mediaRoot = await _ensureMediaRootDir();
+      if (mediaRoot != null) {
+        final flag = File('${mediaRoot.path}/media_seeded.flag');
+        if (!await flag.exists()) {
+          await flag.writeAsString('1', flush: true);
+        }
+        final payload = jsonEncode(items.map((e) => e.toJson()).toList());
+        final tmpFile = File('${mediaRoot.path}/media_index.json.tmp');
+        final indexFile = File('${mediaRoot.path}/media_index.json');
+        await tmpFile.writeAsString(payload, flush: true);
+        await tmpFile.rename(indexFile.path);
+      }
+    } catch (_) {}
   }
 
   Future<Directory?> _ensureMediaRootDir() async {
@@ -133,10 +379,16 @@ class StorageManager {
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getStringList(_recordsKey) ?? [];
-      return raw
-          .map((e) =>
-              FlightRecordSummary.fromJson(jsonDecode(e) as Map<String, dynamic>))
-          .toList();
+      final out = <FlightRecordSummary>[];
+      for (final e in raw) {
+        try {
+          final decoded = jsonDecode(e);
+          if (decoded is Map<String, dynamic>) {
+            out.add(FlightRecordSummary.fromJson(decoded));
+          }
+        } catch (_) {}
+      }
+      return out;
     } catch (_) {
       return [];
     }
@@ -294,18 +546,37 @@ class StorageManager {
     }
   }
 
-  Future<void> deleteMediaFiles(CapturedMediaItem item) async {
-    final path = item.filePath;
-    if (path == null || path.isEmpty) return;
+  Future<void> saveRecordingFrame(
+    String dirPath,
+    int seqNumber,
+    Uint8List jpegBytes,
+  ) async {
     try {
-      final f = File(path);
-      if (await f.exists()) {
-        await f.delete();
-        return;
-      }
-      final d = Directory(path);
-      if (await d.exists()) {
-        await d.delete(recursive: true);
+      final seq = seqNumber.toString().padLeft(6, '0');
+      final file = File('$dirPath/frame_$seq.jpg');
+      await file.writeAsBytes(jpegBytes, flush: true);
+    } catch (_) {}
+  }
+
+  Future<void> deleteMediaFiles(CapturedMediaItem item) async {
+    try {
+      final root = await _ensureMediaRootDir();
+      final candidates = <String>[
+        if (item.filePath != null && item.filePath!.isNotEmpty) item.filePath!,
+        if (root != null && item.type == MediaType.photo)
+          '${root.path}/photo_${item.id}.jpg',
+        if (root != null && item.type == MediaType.video)
+          '${root.path}/clip_${item.id}',
+      ];
+      for (final path in candidates) {
+        final f = File(path);
+        if (await f.exists()) {
+          await f.delete();
+        }
+        final d = Directory(path);
+        if (await d.exists()) {
+          await d.delete(recursive: true);
+        }
       }
     } catch (_) {}
   }

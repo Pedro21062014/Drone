@@ -445,7 +445,33 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         ),
                       ),
 
-                      const SizedBox(width: 14),
+                      const SizedBox(width: 10),
+
+                      // Alternar Linhas da Grade na câmera (1 toque)
+                      GestureDetector(
+                        onTap: () => ctrl.updateSettings(
+                          s.copyWith(showGridlines: !s.showGridlines),
+                        ),
+                        child: Tooltip(
+                          message: s.showGridlines
+                              ? 'Ocultar linhas da grade'
+                              : 'Mostrar linhas da grade',
+                          child: Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: Icon(
+                              s.showGridlines
+                                  ? Icons.grid_on
+                                  : Icons.grid_off,
+                              color: s.showGridlines
+                                  ? DjiTheme.djiYellow
+                                  : Colors.white54,
+                              size: 19,
+                            ),
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(width: 8),
 
                       // Botão Configurações (...)
                       GestureDetector(
@@ -1136,14 +1162,41 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                     border: Border.all(
                         color: DjiTheme.djiGreen.withValues(alpha: 0.65)),
                   ),
-                  child: Text(
-                    '${ctrl.detectedBodies.length} ${ctrl.detectedBodies.length == 1 ? 'alvo detectado' : 'alvos detectados'} (pessoas/carros) • Segure para travar em vermelho',
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: DjiTheme.djiGreen,
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          '${ctrl.detectedBodies.length} ${ctrl.detectedBodies.length == 1 ? 'alvo detectado' : 'alvos detectados'} (pessoas/carros) • Segure p/ travar',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: DjiTheme.djiGreen,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: () => ctrl.setBodyDetectionEnabled(false),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: Colors.white12,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Text(
+                            'Ocultar',
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),

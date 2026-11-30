@@ -63,7 +63,7 @@ class FlightSettings {
     this.pitchTrim = 0.0,
     this.rollTrim = 0.0,
     this.yawExpo = 0.5,
-    this.showGridlines = true,
+    this.showGridlines = false,
     this.showHistogram = false,
     this.showVerticalMask916 = false,
     this.proExposureMode = false,
@@ -162,6 +162,105 @@ class FlightSettings {
       digitalZoom: digitalZoom ?? this.digitalZoom,
       hdVideoDefinition: hdVideoDefinition ?? this.hdVideoDefinition,
       frequency58Ghz: frequency58Ghz ?? this.frequency58Ghz,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'obstacleAction': obstacleAction.name,
+        'autoRthAltitudeMeters': autoRthAltitudeMeters,
+        'maxAltitudeMeters': maxAltitudeMeters,
+        'maxDistanceMeters': maxDistanceMeters,
+        'rthReturnSpeedMs': rthReturnSpeedMs,
+        'rthSafetyMarginPercent': rthSafetyMarginPercent,
+        'criticalBatteryPercent': criticalBatteryPercent,
+        'gpsTakeoffLock': gpsTakeoffLock,
+        'unitSystem': unitSystem.name,
+        'stickMode': stickMode.name,
+        'speedProfile': speedProfile.name,
+        'showVirtualJoysticks': showVirtualJoysticks,
+        'pitchTrim': pitchTrim,
+        'rollTrim': rollTrim,
+        'yawExpo': yawExpo,
+        'showGridlines': showGridlines,
+        'showHistogram': showHistogram,
+        'showVerticalMask916': showVerticalMask916,
+        'proExposureMode': proExposureMode,
+        'iso': iso,
+        'shutterSpeed': shutterSpeed,
+        'evCompensation': evCompensation,
+        'whiteBalanceKelvin': whiteBalanceKelvin,
+        'videoCodec': videoCodec.name,
+        'antiFlicker': antiFlicker,
+        'digitalZoom': digitalZoom,
+        'hdVideoDefinition': hdVideoDefinition,
+        'frequency58Ghz': frequency58Ghz,
+      };
+
+  factory FlightSettings.fromJson(Map<String, dynamic> json) {
+    T enumByName<T extends Enum>(List<T> values, Object? raw, T fallback) {
+      if (raw is String) {
+        for (final v in values) {
+          if (v.name == raw) return v;
+        }
+      }
+      return fallback;
+    }
+
+    return FlightSettings(
+      obstacleAction: enumByName(
+        ObstacleAction.values,
+        json['obstacleAction'],
+        ObstacleAction.brake,
+      ),
+      autoRthAltitudeMeters:
+          (json['autoRthAltitudeMeters'] as num?)?.toDouble() ?? 30.0,
+      maxAltitudeMeters:
+          (json['maxAltitudeMeters'] as num?)?.toDouble() ?? 120.0,
+      maxDistanceMeters:
+          (json['maxDistanceMeters'] as num?)?.toDouble() ?? 500.0,
+      rthReturnSpeedMs:
+          (json['rthReturnSpeedMs'] as num?)?.toDouble() ?? 6.0,
+      rthSafetyMarginPercent:
+          (json['rthSafetyMarginPercent'] as num?)?.toDouble() ?? 12.0,
+      criticalBatteryPercent:
+          (json['criticalBatteryPercent'] as num?)?.toDouble() ?? 20.0,
+      gpsTakeoffLock: json['gpsTakeoffLock'] as bool? ?? true,
+      unitSystem: enumByName(
+        UnitSystem.values,
+        json['unitSystem'],
+        UnitSystem.metric,
+      ),
+      stickMode: enumByName(
+        StickMode.values,
+        json['stickMode'],
+        StickMode.mode2,
+      ),
+      speedProfile: enumByName(
+        SpeedProfile.values,
+        json['speedProfile'],
+        SpeedProfile.normal,
+      ),
+      showVirtualJoysticks: json['showVirtualJoysticks'] as bool? ?? true,
+      pitchTrim: (json['pitchTrim'] as num?)?.toDouble() ?? 0.0,
+      rollTrim: (json['rollTrim'] as num?)?.toDouble() ?? 0.0,
+      yawExpo: (json['yawExpo'] as num?)?.toDouble() ?? 0.5,
+      showGridlines: json['showGridlines'] as bool? ?? false,
+      showHistogram: json['showHistogram'] as bool? ?? false,
+      showVerticalMask916: json['showVerticalMask916'] as bool? ?? false,
+      proExposureMode: json['proExposureMode'] as bool? ?? false,
+      iso: json['iso'] as int? ?? 100,
+      shutterSpeed: json['shutterSpeed'] as String? ?? '1/500',
+      evCompensation: (json['evCompensation'] as num?)?.toDouble() ?? 0.0,
+      whiteBalanceKelvin: json['whiteBalanceKelvin'] as int? ?? 5500,
+      videoCodec: enumByName(
+        VideoCodec.values,
+        json['videoCodec'],
+        VideoCodec.h264,
+      ),
+      antiFlicker: json['antiFlicker'] as String? ?? '60 Hz',
+      digitalZoom: (json['digitalZoom'] as num?)?.toDouble() ?? 1.0,
+      hdVideoDefinition: json['hdVideoDefinition'] as bool? ?? true,
+      frequency58Ghz: json['frequency58Ghz'] as bool? ?? true,
     );
   }
 }

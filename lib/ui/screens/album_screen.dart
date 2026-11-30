@@ -19,6 +19,16 @@ class AlbumScreen extends StatefulWidget {
 class _AlbumScreenState extends State<AlbumScreen> {
   int _filter = 0; // 0: Tudo, 1: Fotos, 2: Vídeos, 3: Favoritos
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        context.read<DroneController>().refreshMediaAlbum();
+      }
+    });
+  }
+
   String _formatDuration(int sec) {
     final m = (sec ~/ 60).toString().padLeft(2, '0');
     final s = (sec % 60).toString().padLeft(2, '0');
@@ -33,7 +43,16 @@ class _AlbumScreenState extends State<AlbumScreen> {
       return f.existsSync() ? f : null;
     }
     final firstFrame = File('$path/frame_000001.jpg');
-    return firstFrame.existsSync() ? firstFrame : null;
+    if (firstFrame.existsSync()) return firstFrame;
+    final dir = Directory(path);
+    if (!dir.existsSync()) return null;
+    final frames = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.endsWith('.jpg'))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+    return frames.isNotEmpty ? frames.first : null;
   }
 
   void _openViewer(BuildContext context, CapturedMediaItem item) {

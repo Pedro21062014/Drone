@@ -308,25 +308,6 @@ class _DetectedBodiesPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Se houver 2+ corpos verdes detectados, desenha linha guia verde suave conectando os centros
-    if (bodies.length >= 2) {
-      final linkPaint = Paint()
-        ..color = DjiTheme.djiGreen.withValues(alpha: 0.45)
-        ..strokeWidth = 1.4
-        ..style = PaintingStyle.stroke;
-      for (int i = 0; i < bodies.length - 1; i++) {
-        final a = Offset(
-          bodies[i].centerX * size.width,
-          bodies[i].centerY * size.height,
-        );
-        final b = Offset(
-          bodies[i + 1].centerX * size.width,
-          bodies[i + 1].centerY * size.height,
-        );
-        canvas.drawLine(a, b, linkPaint);
-      }
-    }
-
     for (final body in bodies) {
       final isLocked = body.id == lockedBodyId;
       final color = isLocked ? DjiTheme.djiRed : DjiTheme.djiGreen;

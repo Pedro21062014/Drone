@@ -374,18 +374,26 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
         const SizedBox(height: 10),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Gridlines', style: TextStyle(fontSize: 12.5)),
+          title: const Text('Linhas da Grade (3x3 e Diagonais)',
+              style: TextStyle(fontSize: 12.5)),
           value: s.showGridlines,
           onChanged: (v) =>
               widget.controller.updateSettings(s.copyWith(showGridlines: v)),
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('9:16 Vertical Guide',
+          title: const Text('Guia Vertical 9:16',
               style: TextStyle(fontSize: 12.5)),
           value: s.showVerticalMask916,
           onChanged: (v) => widget.controller
               .updateSettings(s.copyWith(showVerticalMask916: v)),
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Contornos de Detecção (Pessoas/Carros)',
+              style: TextStyle(fontSize: 12.5)),
+          value: widget.controller.bodyDetectionEnabled,
+          onChanged: widget.controller.setBodyDetectionEnabled,
         ),
       ],
     );
