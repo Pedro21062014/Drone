@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart' hide Path;
+import '../../core/managers/offline_map_cache_manager.dart';
 import '../../core/models/drone_telemetry.dart';
 import '../../core/theme/dji_theme.dart';
 
@@ -167,9 +168,14 @@ class _MiniMapViewState extends State<_MiniMapView> {
           children: [
             TileLayer(
               urlTemplate: _satellite
-                  ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
-                  : 'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+                  ? OfflineMapCacheManager.satelliteUrlTemplate
+                  : OfflineMapCacheManager.streetUrlTemplate,
               userAgentPackageName: 'com.skyfly.l900',
+              tileProvider: CachedSatelliteTileProvider(
+                layerKey: _satellite
+                    ? OfflineMapCacheManager.satelliteLayerKey
+                    : OfflineMapCacheManager.streetLayerKey,
+              ),
             ),
             if (trailPoints.length >= 2)
               PolylineLayer(

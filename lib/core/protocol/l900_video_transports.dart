@@ -532,43 +532,65 @@ class JieliDeviceDesc {
   final int videoFormat; // 0 = JPEG, 1 = H.264 (default RxDrone = 1)
   final int netMode; // 0 = TCP (2229/2224/2225, default RxDrone = 0), 1 = UDP (2229)
   final bool rearSupported;
+  final String protocolVersion; // "0"=i, "1"=FH>, "2"=g, "3"=HY 0x58/0x68, "4"=WS 0xFFFE, "5"=i(true), "6"=DA 0xA55A
+  final String productsModel;
+  final String firmwareVersion;
+  final String deviceType;
+  final String cameraType;
   final String rawText;
 
   const JieliDeviceDesc({
     this.videoFormat = 1,
     this.netMode = 0,
     this.rearSupported = false,
+    this.protocolVersion = '',
+    this.productsModel = '',
+    this.firmwareVersion = '',
+    this.deviceType = '',
+    this.cameraType = '',
     this.rawText = '',
   });
 }
 
-/// Busca `dev_desc.txt` na porta HTTP 8080 exatamente como `hdservice/CommunicationService` no RxDrone.
+/// Busca `dev_desc.txt` na porta HTTP 8080 (ou HTTP 80) como `CommunicationService` no RxDrone.
 Future<JieliDeviceDesc?> fetchJieliDeviceDesc(
   String host, {
   Duration timeout = const Duration(milliseconds: 900),
 }) async {
+  final urls = <String>[
+    'http://$host:8080/mnt/spiflash/res/dev_desc.txt',
+    'http://$host:8080/mnt/sd0/dev_desc.txt',
+    'http://$host:8080/dev_desc.txt',
+    'http://$host/mnt/spiflash/res/dev_desc.txt',
+  ];
   final client = HttpClient()..connectionTimeout = timeout;
   try {
-    final req = await client
-        .getUrl(Uri.parse('http://$host:8080/mnt/spiflash/res/dev_desc.txt'))
-        .timeout(timeout);
-    final resp = await req.close().timeout(timeout);
-    if (resp.statusCode != 200) return null;
-    final body = await resp.transform(utf8.decoder).join().timeout(timeout);
-    if (body.trim().isEmpty) return null;
-    final parsed = jsonDecode(body);
-    if (parsed is! Map<String, dynamic>) return null;
-    final rtsType = '${parsed['rts_type'] ?? '1'}';
-    final netType = '${parsed['net_type'] ?? '0'}';
-    final behind = parsed['behind_support'];
-    final rearOk = behind is List && behind.isNotEmpty;
-    return JieliDeviceDesc(
-      videoFormat: rtsType == '0' ? 0 : 1,
-      netMode: netType == '1' ? 1 : 0,
-      rearSupported: rearOk,
-      rawText: body,
-    );
-  } catch (_) {
+    for (final url in urls) {
+      try {
+        final req = await client.getUrl(Uri.parse(url)).timeout(timeout);
+        final resp = await req.close().timeout(timeout);
+        if (resp.statusCode != 200) continue;
+        final body = await resp.transform(utf8.decoder).join().timeout(timeout);
+        if (body.trim().isEmpty) continue;
+        final parsed = jsonDecode(body);
+        if (parsed is! Map<String, dynamic>) continue;
+        final rtsType = '${parsed['rts_type'] ?? '1'}';
+        final netType = '${parsed['net_type'] ?? '0'}';
+        final behind = parsed['behind_support'];
+        final rearOk = behind is List && behind.isNotEmpty;
+        return JieliDeviceDesc(
+          videoFormat: rtsType == '0' ? 0 : 1,
+          netMode: netType == '1' ? 1 : 0,
+          rearSupported: rearOk,
+          protocolVersion: '${parsed['protocol_version'] ?? ''}'.trim(),
+          productsModel: '${parsed['products_model'] ?? parsed['product_type'] ?? ''}'.trim(),
+          firmwareVersion: '${parsed['firmware_version'] ?? ''}'.trim(),
+          deviceType: '${parsed['device_type'] ?? ''}'.trim(),
+          cameraType: '${parsed['camera_type'] ?? ''}'.trim(),
+          rawText: body,
+        );
+      } catch (_) {}
+    }
     return null;
   } finally {
     client.close(force: true);

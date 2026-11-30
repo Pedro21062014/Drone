@@ -16,39 +16,74 @@ class L900LinkDiagnostics {
   final String localIp;
   final String droneIp;
   final String detectedFamily;
+  final String telemetryProtocol;
   final bool boundToWifi;
   final int packetsSent;
   final int packetsReceived;
+  final int rawTelemetryPackets;
   final int videoPacketsReceived;
   final int decodedFrames;
   final String activeVideoTransport;
   final String savedDefaultLabel;
   final String statusText;
   final String cameraStatusText;
+  final List<String> recentRxHex;
+  final bool wifiDisconnected;
 
   const L900LinkDiagnostics({
     this.ssid = '',
     this.localIp = '',
     this.droneIp = '192.168.80.1',
     this.detectedFamily = 'AutoDetect Multi-Porta',
+    this.telemetryProtocol = 'Sondando (HY 0x58 / FH> / WS / CTP)',
     this.boundToWifi = false,
     this.packetsSent = 0,
     this.packetsReceived = 0,
+    this.rawTelemetryPackets = 0,
     this.videoPacketsReceived = 0,
     this.decodedFrames = 0,
     this.activeVideoTransport = 'Sondando câmera...',
     this.savedDefaultLabel = '',
     this.statusText = 'Desconectado',
     this.cameraStatusText = 'Aguardando vídeo',
+    this.recentRxHex = const [],
+    this.wifiDisconnected = false,
   });
 }
 
 /// Adaptador Wi-Fi 5G para LYZRC L900 / L900 Pro / HFun Pro / RX Drone:
 /// - AutoDetect inteligente em múltiplas portas UDP/TCP/RTSP/HTTP com pacotes de ativação (wakeup)
 /// - Salva automaticamente a porta/transporte que respondeu como padrão para conexões futuras
-/// - Telemetria e controle contínuos (FH< / FH>, S2X, CooingDV, CTP: BAT_STATUS)
+/// - Telemetria e controle contínuos (HY 0x68/0x58, FH< / FH>, WS 0xFFFD/0xFFFE, DA 0xA5, S2X, CooingDV, CTP)
 /// - Decodificação nativa H.264/H.265 (MediaCodec Android / VideoToolbox iOS) + MJPEG/RTP
 class L900UdpAdapter implements DroneProtocolAdapter {
+  static const Set<int> _protectedVideoPorts = {
+    80,
+    554,
+    2224,
+    2225,
+    2229,
+    6666,
+    7060,
+    7070,
+    8080,
+    8554,
+    8800,
+    8801,
+    8888,
+    10900,
+    50000,
+  };
+
+  static const Set<int> _telemetryControlPorts = {
+    3456,
+    3457,
+    7080,
+    7081,
+    7099,
+    40000,
+  };
+
   final StorageManager _storage = StorageManager();
 
   final _telemetryController = StreamController<DroneTelemetry>.broadcast();
@@ -60,6 +95,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   final Map<int, RawDatagramSocket> _udpListeners = {};
   final Map<int, RtpVideoReassembler> _portRtpReassemblers = {};
   Socket? _ctpSocket;
+  Socket? _tcp6080Socket;
 
   final JieLiCtpStreamParser _ctpParser = JieLiCtpStreamParser();
   final JieLi2224FragmentReassembler _jieli2224 = JieLi2224FragmentReassembler();
@@ -81,14 +117,28 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   Timer? _flowProbeTimer;
   Timer? _genericWakeupTimer;
   Timer? _autonomousTimer;
+  Timer? _hyPulseTimer;
 
   ControlInput _lastInput = const ControlInput();
   DroneTelemetry _telemetry = const DroneTelemetry();
 
   String _resolvedDroneIp = L900ProtocolConfig.droneIp;
   WifiLinkInfo _wifiInfo = const WifiLinkInfo();
+  String _initialConnectedSsid = '';
   int _activeControlPort = L900ProtocolConfig.controlUdpPort;
-  String _activeControlProtocol = 'fh'; // 'fh', 's2x', 'cooing'
+  // 'hy0x58' | 'fh' | 'ws' | 'da' | 's2x' | 'cooing' | 'ctp'
+  String _activeControlProtocol = 'hy0x58';
+  bool _protocolLocked = false;
+  String _detectedTelemetryProtocol = 'Sondando (HY 0x58 / FH> / WS / CTP)';
+
+  // Estado de flags do protocolo HY (`0x68 0x01 0x0D` + `0x68 0x0B 0x08`)
+  int _hyFlag0 = 0;
+  int _hyFlag1 = 0;
+  int _hyFlag3 = 0;
+  int _hyModeR = 0;
+  bool _hyFlipModeByte = false;
+
+  final List<String> _recentRxHex = [];
 
   int _txCount = 0;
   int _rxCount = 0;
@@ -99,10 +149,13 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   bool _connecting = false;
   bool _hdMode = true;
   bool _useDownwardCam = false;
+  bool _wifiDisconnected = false;
+  bool _hadLiveDroneTraffic = false;
 
   DateTime? _lastTelemetryRxAt;
   DateTime? _lastVideoFrameAt;
   DateTime? _lastVideoPktAt;
+  DateTime? _lastAnyDroneTrafficAt;
 
   String _detectedFamily = 'AutoDetect Multi-Porta';
   String _activeVideoTransport = 'Iniciando...';
@@ -146,6 +199,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   int _prevLowVoltageLevel = 0;
   bool _prevArmed = false;
   int _prevFlagBit1 = 0;
+  bool _prevImuFailed = false;
+  bool _prevMagFailed = false;
+  bool _prevBaroFailed = false;
+  bool _prevGpsFailed = false;
+  bool _prevMagCalNeeded = false;
   final Map<String, DateTime> _recentEventTimes = {};
 
   @override
@@ -166,14 +224,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         DateTime.now().difference(_lastVideoFrameAt!).inSeconds <= 5;
 
     String status;
-    if (_rxCount == 0) {
+    if (_wifiDisconnected) {
+      status = 'Wi-Fi do drone desconectado';
+    } else if (_rxCount == 0) {
       status = 'Wi-Fi conectado ($_resolvedDroneIp) • Sondando portas do drone...';
     } else if (videoFresh && telemetryFresh) {
-      status = 'Conectado ($_detectedFamily) • Telemetria e Vídeo ativos';
+      status = 'Conectado ($_detectedTelemetryProtocol) • Telemetria e Vídeo ativos';
     } else if (videoFresh) {
       status = 'Câmera ativa ($_activeVideoTransport) • Aguardando telemetria GPS';
     } else if (telemetryFresh) {
-      status = 'Telemetria ativa ($_detectedFamily) • $_cameraStatusText';
+      status = 'Telemetria ativa ($_detectedTelemetryProtocol) • $_cameraStatusText';
     } else {
       status = 'Pacotes RX: $_rxCount • Reconectando telemetria/vídeo...';
     }
@@ -188,15 +248,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       localIp: _wifiInfo.localIp,
       droneIp: _resolvedDroneIp,
       detectedFamily: _detectedFamily,
+      telemetryProtocol: _detectedTelemetryProtocol,
       boundToWifi: _wifiInfo.boundToWifi,
       packetsSent: _txCount,
       packetsReceived: _rxCount,
+      rawTelemetryPackets: _telemetryRxCount,
       videoPacketsReceived: _videoRxCount,
       decodedFrames: _decodedFramesCount,
       activeVideoTransport: _activeVideoTransport,
       savedDefaultLabel: savedLabel,
       statusText: status,
       cameraStatusText: _cameraStatusText,
+      recentRxHex: List<String>.unmodifiable(_recentRxHex),
+      wifiDisconnected: _wifiDisconnected,
     );
   }
 
@@ -237,10 +301,47 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _prevLowVoltageLevel = 0;
       _prevArmed = false;
       _prevFlagBit1 = 0;
+      _prevImuFailed = false;
+      _prevMagFailed = false;
+      _prevBaroFailed = false;
+      _prevGpsFailed = false;
+      _prevMagCalNeeded = false;
+      _protocolLocked = false;
+      _detectedTelemetryProtocol = 'Sondando (HY 0x58 / FH> / WS / CTP)';
+      _hyFlag0 = 0;
+      _hyFlag1 = 0;
+      _hyFlag3 = 0;
+      _hyModeR = 0;
+      _hyFlipModeByte = false;
+      _txCount = 0;
+      _rxCount = 0;
+      _telemetryRxCount = 0;
+      _videoRxCount = 0;
+      _decodedFramesCount = 0;
+      _lastTelemetryRxAt = null;
+      _lastVideoFrameAt = null;
+      _lastVideoPktAt = null;
+      _lastAnyDroneTrafficAt = null;
+      _jieliAccessAcked = false;
+      _jieliVideoParamSeen = false;
+      _jieliStreamRequested = false;
+      _jieliAccessCompleter = null;
+      _ctpAttemptIndex = 0;
+      _bl60xLockedPort = null;
+      _bl60xLastFrameId = 0;
+      _bl60xLastFragMask = 0;
+      _fallbackProbesStarted = false;
+      _lastSentSatsHint = 0;
+      _wakeupTick = 0;
+      _wifiDisconnected = false;
+      _hadLiveDroneTraffic = false;
+      _recentRxHex.clear();
       _recentEventTimes.clear();
+      _telemetry = const DroneTelemetry();
 
       // 2. Vincula tráfego ao Wi-Fi do drone no Android e descobre IP do Gateway
       _wifiInfo = await WifiNetworkBridge.getWifiInfo(bindFirst: true);
+      _initialConnectedSsid = _wifiInfo.ssid;
       _resolvedDroneIp = _resolveTargetDroneIp(_wifiInfo);
       if (!L900ProtocolConfig.manualEndpointOverride &&
           _resolvedDroneIp.isNotEmpty) {
@@ -260,12 +361,17 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         _activeControlPort,
         3456,
         3457,
+        7080,
+        7081,
         ...L900ProtocolConfig.autoDetectVideoUdpPorts,
         40000,
       };
       for (final port in portsToBind) {
         await _bindFixedUdpPort(port);
       }
+
+      // 3b. Conecta TCP 6080 em background para modelos com telemetria TCP (`protocol.t0`)
+      unawaited(_connectTcp6080());
 
       // 4. Emite estado inicial com RSSI real do Wi-Fi
       _telemetry = _telemetry.copyWith(
@@ -276,7 +382,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       );
       _emitTelemetry();
 
-      // 5. Inicializa GPS/telemetria FH< (`initGpsInfo` 0x64 + `requestGpsInfo` 0x65) na porta 3456
+      // 5. Inicializa GPS/telemetria FH< (`initGpsInfo` 0x64 + `requestGpsInfo` 0x65) + HY (`0x68`)
       unawaited(_sendFhInitHandshake());
 
       // 6. Loop de envio 20 Hz (50 ms) para controle & keepalive UDP
@@ -362,11 +468,118 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         return 's2x';
       case L900ProtocolProfile.cooingDv:
         return 'cooing';
-      case L900ProtocolProfile.flowUfo:
       case L900ProtocolProfile.rxDroneFhGps:
+        return 'fh';
+      case L900ProtocolProfile.flowUfo:
       case L900ProtocolProfile.fullhanVison:
       case L900ProtocolProfile.autoDetect:
-        return 'fh';
+        return 'hy0x58';
+    }
+  }
+
+  Future<void> _connectTcp6080() async {
+    if (_disposed) return;
+    try {
+      await _tcp6080Socket?.close();
+    } catch (_) {}
+    _tcp6080Socket = null;
+    try {
+      final sock = await Socket.connect(
+        InternetAddress(_resolvedDroneIp),
+        L900ProtocolConfig.hyTcpControlPort,
+        timeout: const Duration(seconds: 2),
+      );
+      if (_disposed) {
+        await sock.close();
+        return;
+      }
+      _tcp6080Socket = sock;
+      sock.listen(
+        (chunk) {
+          if (_disposed || chunk.isEmpty) return;
+          _rxCount++;
+          _lastAnyDroneTrafficAt = DateTime.now();
+          _hadLiveDroneTraffic = true;
+          final parsed = L900TelemetryParser.parseUdp(chunk);
+          _recordRawRxHex(
+            'TCP:6080',
+            chunk,
+            proto: parsed.hasUpdate ? parsed.telemetryProtocolName : null,
+          );
+          if (parsed.hasUpdate) {
+            _lockProtocolFromParsed(parsed, sourcePort: 6080, isTcp: true);
+            _applyParsedTelemetry(parsed);
+          }
+        },
+        onError: (_) {
+          _tcp6080Socket = null;
+        },
+        onDone: () {
+          _tcp6080Socket = null;
+        },
+      );
+    } catch (_) {
+      // Nem todo drone escuta TCP 6080; UDP 3456/7080/7081 continua ativo.
+    }
+  }
+
+  void _recordRawRxHex(String channel, Uint8List data, {String? proto}) {
+    final now = DateTime.now();
+    final hh = now.hour.toString().padLeft(2, '0');
+    final mm = now.minute.toString().padLeft(2, '0');
+    final ss = now.second.toString().padLeft(2, '0');
+    final hex = L900ProtocolConfig.encodeHex(data, maxBytes: 24);
+    final tag = proto != null ? ' [$proto]' : ' [RAW]';
+    final line = '$hh:$mm:$ss $channel$tag (${data.length}B): $hex';
+    _recentRxHex.insert(0, line);
+    if (_recentRxHex.length > 12) {
+      _recentRxHex.removeRange(12, _recentRxHex.length);
+    }
+  }
+
+  void _lockProtocolFromParsed(
+    ParsedDroneTelemetry p, {
+    required int sourcePort,
+    bool isTcp = false,
+  }) {
+    final name = p.telemetryProtocolName ?? p.sourceTag ?? '';
+    if (name.isNotEmpty) {
+      _detectedTelemetryProtocol = name;
+    }
+    if (L900ProtocolConfig.activeProfile != L900ProtocolProfile.autoDetect &&
+        _protocolLocked) {
+      return;
+    }
+
+    if (name.contains('HY 0x58') || name.contains('0x58')) {
+      _activeControlProtocol = 'hy0x58';
+      _protocolLocked = true;
+    } else if (name.contains('FH>') || name.contains('FH')) {
+      _activeControlProtocol = 'fh';
+      _protocolLocked = true;
+    } else if (name.contains('WS')) {
+      _activeControlProtocol = 'ws';
+      _protocolLocked = true;
+    } else if (name.contains('DA')) {
+      _activeControlProtocol = 'da';
+      _protocolLocked = true;
+    } else if (name.contains('S2X') || name.contains('0x66')) {
+      _activeControlProtocol = 's2x';
+      _protocolLocked = true;
+    } else if (name.contains('CTP')) {
+      if (!_protocolLocked) {
+        _activeControlProtocol = 'ctp';
+      }
+    }
+
+    // Protege `_activeControlPort` contra sobrescrita por portas de vídeo/streaming!
+    if (!isTcp &&
+        sourcePort > 0 &&
+        sourcePort < 65536 &&
+        !_protectedVideoPorts.contains(sourcePort)) {
+      if (_telemetryControlPorts.contains(sourcePort) || _protocolLocked) {
+        _activeControlPort = sourcePort;
+      }
     }
   }
 
@@ -568,17 +781,20 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       }
     }
 
-    // 5. Telemetria UDP (FH>, 0x66..0x99, CooingDV 7099, CooingDV JieLi 2228)
+    // 5. Telemetria UDP (HY 0x58, FH>, WS 0xFFFE, DA 0xA5, S2X 0x66..0x99, CooingDV 7099/2228)
     final parsed = L900TelemetryParser.parseUdp(data);
+    if (isControlSocket ||
+        _telemetryControlPorts.contains(localPort) ||
+        parsed.hasUpdate) {
+      _recordRawRxHex(
+        'UDP:$localPort<-$sourcePort',
+        data,
+        proto: parsed.hasUpdate ? parsed.telemetryProtocolName : null,
+      );
+    }
+
     if (parsed.hasUpdate) {
-      if (L900ProtocolConfig.activeProfile == L900ProtocolProfile.autoDetect) {
-        if (sourcePort > 0 && sourcePort < 65536 && sourcePort != 2224 && sourcePort != 6666) {
-          _activeControlPort = sourcePort;
-        }
-        if (parsed.sourceTag != null && parsed.sourceTag!.contains('0x66')) {
-          _activeControlProtocol = 's2x';
-        }
-      }
+      _lockProtocolFromParsed(parsed, sourcePort: sourcePort);
       _applyParsedTelemetry(parsed);
       return;
     }
@@ -589,6 +805,8 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       if (rUnits.isNotEmpty) {
         _videoRxCount++;
         _lastVideoPktAt = DateTime.now();
+        _lastAnyDroneTrafficAt = DateTime.now();
+        _hadLiveDroneTraffic = true;
         for (final u in rUnits) {
           _deliverVideoUnit(
             u,
@@ -600,8 +818,13 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       }
     }
 
-    if (isControlSocket || localPort == 3456 || localPort == 3457) {
+    if (isControlSocket ||
+        localPort == 3456 ||
+        localPort == 3457 ||
+        localPort == 7080 ||
+        localPort == 7081) {
       _lastTelemetryRxAt = DateTime.now();
+      _lastAnyDroneTrafficAt = DateTime.now();
       _telemetryRxCount++;
       if (_telemetryRxCount % 5 == 1) _emitDiagnostics();
     }
@@ -619,13 +842,20 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   void _applyParsedTelemetry(ParsedDroneTelemetry p) {
     _telemetryRxCount++;
     _lastTelemetryRxAt = DateTime.now();
+    _lastAnyDroneTrafficAt = DateTime.now();
+    _hadLiveDroneTraffic = true;
+    _wifiDisconnected = false;
 
     if (p.rxIdBytes != null && p.rxIdBytes!.length >= 4) {
       _rxIdBytes = p.rxIdBytes;
     }
 
+    if (p.telemetryProtocolName != null && p.telemetryProtocolName!.isNotEmpty) {
+      _detectedTelemetryProtocol = p.telemetryProtocolName!;
+    }
     if (p.sourceTag != null && p.sourceTag!.isNotEmpty) {
-      if (!_detectedFamily.contains('JieLi') && p.sourceTag!.contains('FH')) {
+      if (!_detectedFamily.contains('JieLi') &&
+          (p.sourceTag!.contains('FH') || p.sourceTag!.contains('HY') || p.sourceTag!.contains('WS'))) {
         _detectedFamily = p.sourceTag!;
       }
     }
@@ -653,6 +883,70 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     final nextArmed = p.isMotorsArmed ??
         (nextAlt >= 0.4 ? true : _telemetry.isMotorsArmed);
 
+    final nextImuFailed = p.imuFailed ?? _telemetry.imuFailed;
+    final nextMagFailed = p.magFailed ?? _telemetry.magFailed;
+    final nextBaroFailed = p.baroFailed ?? _telemetry.baroFailed;
+    final nextGpsFailed = p.gpsFailed ?? _telemetry.gpsFailed;
+    final nextMagCalNeeded =
+        p.magCalibrationNeeded ?? _telemetry.magCalibrationNeeded;
+
+    // Alertas reais de sensores & calibração magnética
+    if (nextImuFailed && !_prevImuFailed) {
+      _emitEvent(
+        DroneEventMessage(
+          code: 'sensor_imu_fail',
+          title: 'Falha no giroscópio / IMU — calibre o drone antes de voar',
+          severity: DroneEventSeverity.error,
+        ),
+        cooldown: const Duration(seconds: 15),
+      );
+    }
+    if (nextMagFailed && !_prevMagFailed) {
+      _emitEvent(
+        DroneEventMessage(
+          code: 'sensor_mag_fail',
+          title: 'Falha na bússola (magnetômetro) — evite decolar',
+          severity: DroneEventSeverity.error,
+        ),
+        cooldown: const Duration(seconds: 15),
+      );
+    }
+    if (nextBaroFailed && !_prevBaroFailed) {
+      _emitEvent(
+        DroneEventMessage(
+          code: 'sensor_baro_fail',
+          title: 'Alerta no barômetro de altitude',
+          severity: DroneEventSeverity.warning,
+        ),
+        cooldown: const Duration(seconds: 15),
+      );
+    }
+    if (nextGpsFailed && !_prevGpsFailed) {
+      _emitEvent(
+        DroneEventMessage(
+          code: 'sensor_gps_fail',
+          title: 'Módulo GPS sem comunicação',
+          severity: DroneEventSeverity.error,
+        ),
+        cooldown: const Duration(seconds: 15),
+      );
+    }
+    if (nextMagCalNeeded && !_prevMagCalNeeded) {
+      _emitEvent(
+        DroneEventMessage(
+          code: 'sensor_mag_cal',
+          title: 'Interferência magnética — recomenda-se calibrar a bússola',
+          severity: DroneEventSeverity.warning,
+        ),
+        cooldown: const Duration(seconds: 12),
+      );
+    }
+    _prevImuFailed = nextImuFailed;
+    _prevMagFailed = nextMagFailed;
+    _prevBaroFailed = nextBaroFailed;
+    _prevGpsFailed = nextGpsFailed;
+    _prevMagCalNeeded = nextMagCalNeeded;
+
     // Atualiza coordenadas e Home real assim que houver leitura GPS do drone
     final nextLat = p.latitude ?? _telemetry.latitude;
     final nextLng = p.longitude ?? _telemetry.longitude;
@@ -664,7 +958,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       nextHomeLng = p.longitude!;
     }
 
-    // Detecta transições reais de GPS ON/OFF, GPS Lock, Bateria Baixa e Estado de Voo (0x65)
+    // Detecta transições reais de GPS ON/OFF, GPS Lock, Bateria Baixa e Estado de Voo
     if (p.planeFlagBit1 != null || p.gpsModeEnabled != null || p.lowVoltageLevel != null) {
       if (_hasAppliedFhTelemetry) {
         if (p.gpsModeEnabled != null && p.gpsModeEnabled != _prevGpsModeEnabled) {
@@ -810,6 +1104,15 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       headlessMode: p.headlessMode ?? _telemetry.headlessMode,
       wifiSignalPercent: _rssiToPercent(_wifiInfo.rssi),
       wifiRssiDbm: _wifiInfo.rssi,
+      rcBatteryPercent: p.rcBatteryPercent ?? _telemetry.rcBatteryPercent,
+      gpsQuality: p.gpsQuality ?? _telemetry.gpsQuality,
+      imuFailed: nextImuFailed,
+      magFailed: nextMagFailed,
+      baroFailed: nextBaroFailed,
+      gpsFailed: nextGpsFailed,
+      magCalibrationNeeded: nextMagCalNeeded,
+      telemetryProtocolName:
+          p.telemetryProtocolName ?? _telemetry.telemetryProtocolName,
     );
     _lastSentSatsHint = nextSats;
     _emitTelemetry();
@@ -859,6 +1162,9 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     final isFirstFrame = _decodedFramesCount == 0;
     _decodedFramesCount++;
     _lastVideoFrameAt = DateTime.now();
+    _lastAnyDroneTrafficAt = _lastVideoFrameAt;
+    _hadLiveDroneTraffic = true;
+    _wifiDisconnected = false;
     _activeVideoTransport = transportTag;
     _cameraStatusText = 'Vídeo ativo ($transportTag)';
 
@@ -1054,6 +1360,33 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       if (devDesc != null) {
         _jieliFormat = devDesc.videoFormat;
         _jieliNetMode = devDesc.netMode;
+        if (!_protocolLocked &&
+            L900ProtocolConfig.activeProfile == L900ProtocolProfile.autoDetect) {
+          switch (devDesc.protocolVersion) {
+            case '3':
+              _activeControlProtocol = 'hy0x58';
+              _detectedTelemetryProtocol = 'HY 0x58 (dev_desc)';
+              break;
+            case '1':
+              _activeControlProtocol = 'fh';
+              _detectedTelemetryProtocol = 'FH> (dev_desc)';
+              break;
+            case '4':
+              _activeControlProtocol = 'ws';
+              _detectedTelemetryProtocol = 'WS 0xFFFE (dev_desc)';
+              break;
+            case '6':
+              _activeControlProtocol = 'da';
+              _detectedTelemetryProtocol = 'DA 0xA5 (dev_desc)';
+              break;
+            case '0':
+            case '2':
+            case '5':
+              _activeControlProtocol = 's2x';
+              _detectedTelemetryProtocol = 'S2X 0x66 (dev_desc)';
+              break;
+          }
+        }
       }
 
       // 3. DATE_TIME + VIDEO_DATE + CLOSE_FIX_RT_STREAM(GET status=0) exatamente como CommunicationService & HDGPSManualCtrlActivity
@@ -1099,8 +1432,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   void _onJieliCtpBytes(Uint8List chunk) {
     _rxCount++;
     _lastTelemetryRxAt = DateTime.now();
+    _lastAnyDroneTrafficAt = _lastTelemetryRxAt;
+    _hadLiveDroneTraffic = true;
+    _wifiDisconnected = false;
     final msgs = _ctpParser.feed(chunk);
     for (final msg in msgs) {
+      if (msg.topic == 'DRONE_DATA' ||
+          msg.topic == 'FLIGHT_CONTROL' ||
+          msg.topic == 'GPS_INFO') {
+        _recordRawRxHex('CTP:${msg.topic}', chunk, proto: 'CTP');
+      }
       if (msg.topic == 'APP_ACCESS') {
         _jieliAccessAcked = true;
         if (_jieliAccessCompleter != null && !_jieliAccessCompleter!.isCompleted) {
@@ -1654,6 +1995,32 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   // ==================== TELEMETRIA CONTÍNUA & WI-FI WATCHDOG ====================
 
+  void _markWifiDisconnected(String reason) {
+    if (_disposed || _wifiDisconnected) return;
+    _wifiDisconnected = true;
+    _telemetry = _telemetry.copyWith(
+      isConnected: false,
+      flightState: DroneFlightState.disconnected,
+    );
+    _emitTelemetry();
+    _emitEvent(
+      DroneEventMessage(
+        code: 'wifi_lost',
+        title: reason,
+        severity: DroneEventSeverity.warning,
+      ),
+      cooldown: const Duration(seconds: 5),
+    );
+    _emitDiagnostics();
+  }
+
+  bool _sameSubnet(String ipA, String ipB) {
+    final a = ipA.split('.');
+    final b = ipB.split('.');
+    if (a.length != 4 || b.length != 4) return true;
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+  }
+
   Future<void> _periodicLiveRefresh() async {
     if (_disposed) return;
 
@@ -1661,6 +2028,30 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       bindFirst: !_wifiInfo.boundToWifi,
     );
     _wifiInfo = info;
+
+    if (_initialConnectedSsid.isEmpty && info.ssid.isNotEmpty) {
+      _initialConnectedSsid = info.ssid;
+    }
+
+    // 1. Detecção imediata de troca/perda de Wi-Fi do drone (SSID, sub-rede ou silêncio >= 5s)
+    if (_initialConnectedSsid.isNotEmpty &&
+        info.ssid != _initialConnectedSsid &&
+        _hadLiveDroneTraffic) {
+      _markWifiDisconnected('Wi-Fi do drone desconectado (${info.ssid.isEmpty ? "sem rede" : info.ssid})');
+      return;
+    }
+    if (_hadLiveDroneTraffic &&
+        info.localIp.isNotEmpty &&
+        !_sameSubnet(info.localIp, _resolvedDroneIp)) {
+      _markWifiDisconnected('Rede alterada — Wi-Fi do drone desconectado');
+      return;
+    }
+    if (_hadLiveDroneTraffic &&
+        _lastAnyDroneTrafficAt != null &&
+        DateTime.now().difference(_lastAnyDroneTrafficAt!).inSeconds >= 5) {
+      _markWifiDisconnected('Conexão perdida com o drone (>5s sem resposta)');
+      return;
+    }
 
     final newTargetIp = _resolveTargetDroneIp(info);
     if (newTargetIp.isNotEmpty && newTargetIp != _resolvedDroneIp) {
@@ -1686,29 +2077,36 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _txCount++;
     }
 
-    // Garante que handshake 0x64 (rxID0..3) + polling 0x65 continuem se o drone associou depois
-    if (_rxIdBytes == null) {
-      final initPkt = L900ProtocolConfig.buildFhCommandPacket(
-        L900ProtocolConfig.funcPosiInitGps,
+    // Garante que handshake FH 0x64/0x65 e HY 0x68 continuem se não estiver travado em outro protocolo
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      if (_rxIdBytes == null) {
+        final initPkt = L900ProtocolConfig.buildFhCommandPacket(
+          L900ProtocolConfig.funcPosiInitGps,
+          L900ProtocolConfig.funcDataInitGps,
+        );
+        _fhControlSocket?.send(initPkt, InternetAddress(_resolvedDroneIp), 3456);
+        _txCount++;
+      }
+      final reqPkt = L900ProtocolConfig.buildFhCommandPacket(
+        L900ProtocolConfig.funcPosiRequestGps,
         L900ProtocolConfig.funcDataInitGps,
+        rxId: _rxIdBytes,
       );
-      _fhControlSocket?.send(initPkt, InternetAddress(_resolvedDroneIp), _activeControlPort);
+      _fhControlSocket?.send(reqPkt, InternetAddress(_resolvedDroneIp), 3456);
       _txCount++;
     }
-    final reqPkt = L900ProtocolConfig.buildFhCommandPacket(
-      L900ProtocolConfig.funcPosiRequestGps,
-      L900ProtocolConfig.funcDataInitGps,
-      rxId: _rxIdBytes,
-    );
-    _fhControlSocket?.send(reqPkt, InternetAddress(_resolvedDroneIp), _activeControlPort);
-    _txCount++;
+
+    if (_tcp6080Socket == null &&
+        (!_protocolLocked || _activeControlProtocol == 'hy0x58')) {
+      unawaited(_connectTcp6080());
+    }
 
     final estSec = _telemetry.isMotorsArmed
         ? ((_telemetry.batteryPercent / 0.085).round().clamp(0, 1500))
         : ((_telemetry.batteryPercent * 12).round().clamp(0, 1500));
 
     _telemetry = _telemetry.copyWith(
-      isConnected: true,
+      isConnected: !_wifiDisconnected,
       wifiSignalPercent: _rssiToPercent(info.rssi),
       wifiRssiDbm: info.rssi,
       estimatedRemainingFlightSec: estSec,
@@ -1725,6 +2123,24 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _udpListeners[3456] ??
       _controlSocket;
 
+  void _sendHyFrameToPorts(List<int> pkt) {
+    final addr = InternetAddress(_resolvedDroneIp);
+    final targets = <int>{7080, 7081, 3456};
+    if (!_protectedVideoPorts.contains(_activeControlPort)) {
+      targets.add(_activeControlPort);
+    }
+    for (final port in targets) {
+      (_udpListeners[port] ?? _controlSocket)?.send(pkt, addr, port);
+      _txCount++;
+    }
+    if (_tcp6080Socket != null) {
+      try {
+        _tcp6080Socket?.add(pkt);
+        _txCount++;
+      } catch (_) {}
+    }
+  }
+
   Future<void> _sendFhInitHandshake() async {
     final sock = _fhControlSocket;
     if (sock == null || _disposed) return;
@@ -1738,11 +2154,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       L900ProtocolConfig.funcDataInitGps,
       rxId: _rxIdBytes,
     );
+    final hyMode = L900ProtocolConfig.buildHyModePacket(modeR: 1);
+    final hyCtrl = L900ProtocolConfig.buildHyControlPacket();
+
     for (int i = 0; i < 3; i++) {
       if (_disposed) return;
-      sock.send(initPkt, addr, _activeControlPort);
-      sock.send(reqPkt, addr, _activeControlPort);
+      sock.send(initPkt, addr, 3456);
+      sock.send(reqPkt, addr, 3456);
       _txCount += 2;
+      _sendHyFrameToPorts(hyMode);
+      _sendHyFrameToPorts(hyCtrl);
       await Future.delayed(const Duration(milliseconds: 50));
     }
   }
@@ -1756,13 +2177,17 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
     final addr = InternetAddress(_resolvedDroneIp);
     final prof = L900ProtocolConfig.activeProfile;
+    final rollB = toByte(_lastInput.roll);
+    final pitchB = toByte(_lastInput.pitch);
+    final thrB = toByte(_lastInput.throttle);
+    final yawB = toByte(_lastInput.yaw);
 
     if (prof == L900ProtocolProfile.lewei5G || _activeControlProtocol == 's2x') {
       final pkt = L900ProtocolConfig.buildS2xControlPacket(
-        roll: toByte(_lastInput.roll),
-        pitch: toByte(_lastInput.pitch),
-        throttle: toByte(_lastInput.throttle),
-        yaw: toByte(_lastInput.yaw),
+        roll: rollB,
+        pitch: pitchB,
+        throttle: thrB,
+        yaw: yawB,
         flags: _lastInput.headless ? 0x10 : 0x00,
       );
       sock.send(
@@ -1774,25 +2199,36 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     } else if (prof == L900ProtocolProfile.cooingDv ||
         _activeControlProtocol == 'cooing') {
       final pkt = L900ProtocolConfig.buildCooingDvControlPacket(
-        roll: toByte(_lastInput.roll),
-        pitch: toByte(_lastInput.pitch),
-        throttle: toByte(_lastInput.throttle),
-        yaw: toByte(_lastInput.yaw),
+        roll: rollB,
+        pitch: pitchB,
+        throttle: thrB,
+        yaw: yawB,
         flags: _lastInput.headless ? 0x10 : 0x00,
       );
       sock.send(pkt, addr, 7099);
       _txCount++;
-    } else {
+    } else if (_activeControlProtocol == 'ws') {
+      final wsHb = L900ProtocolConfig.buildWsHeartbeatPacket();
+      final wsCtrl = L900ProtocolConfig.buildWsControlPacket(
+        roll: rollB,
+        pitch: pitchB,
+        throttle: thrB,
+        yaw: yawB,
+        headless: _lastInput.headless,
+      );
+      sock.send(wsHb, addr, _activeControlPort);
+      sock.send(wsCtrl, addr, _activeControlPort);
+      _txCount += 2;
+    } else if (_activeControlProtocol == 'fh' && _protocolLocked) {
       final pkt = L900ProtocolConfig.buildFhRockerPacket(
-        roll: toByte(_lastInput.roll),
-        pitch: toByte(_lastInput.pitch),
-        throttle: toByte(_lastInput.throttle),
-        yaw: toByte(_lastInput.yaw),
+        roll: rollB,
+        pitch: pitchB,
+        throttle: thrB,
+        yaw: yawB,
         rxId: _rxIdBytes,
       );
       sock.send(pkt, addr, _activeControlPort);
       _txCount++;
-      // A cada ~500 ms (10 ticks), intercala requestGpsInfo (0x65) para manter telemetria GPS ativa
       if (_txCount % 10 == 0) {
         final req = L900ProtocolConfig.buildFhCommandPacket(
           L900ProtocolConfig.funcPosiRequestGps,
@@ -1802,9 +2238,69 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         sock.send(req, addr, _activeControlPort);
         _txCount++;
       }
+    } else {
+      // HY `0x68 0x01 0x0D` + alternado `0x68 0x0B 0x08` (`protocol.d` padrão do RX DRONE)
+      _hyFlipModeByte = !_hyFlipModeByte;
+      if (_hyFlipModeByte) {
+        _sendHyFrameToPorts(
+          L900ProtocolConfig.buildHyModePacket(modeR: _hyModeR),
+        );
+      }
+      _sendHyFrameToPorts(
+        L900ProtocolConfig.buildHyControlPacket(
+          roll: rollB,
+          pitch: pitchB,
+          throttle: thrB,
+          yaw: yawB,
+          flag0: _hyFlag0 | (_lastInput.headless ? 0x20 : 0),
+          flag1: _hyFlag1,
+          flag3: _hyFlag3,
+        ),
+      );
+      // Enquanto autoDetect não travou em um único protocolo, sonda também `FH<` e `WS` em paralelo
+      if (!_protocolLocked && _txCount % 2 == 0) {
+        final fhPkt = L900ProtocolConfig.buildFhRockerPacket(
+          roll: rollB,
+          pitch: pitchB,
+          throttle: thrB,
+          yaw: yawB,
+          rxId: _rxIdBytes,
+        );
+        sock.send(fhPkt, addr, 3456);
+        _txCount++;
+      }
+      if (!_protocolLocked && _txCount % 10 == 0) {
+        final req = L900ProtocolConfig.buildFhCommandPacket(
+          L900ProtocolConfig.funcPosiRequestGps,
+          L900ProtocolConfig.funcDataInitGps,
+          rxId: _rxIdBytes,
+        );
+        sock.send(req, addr, 3456);
+        _txCount++;
+      }
     }
 
     if (_txCount % 30 == 1) _emitDiagnostics();
+  }
+
+  void _pulseHyFlags({
+    int flag0Mask = 0,
+    int flag1Mask = 0,
+    int flag3Mask = 0,
+    int modeR = 0,
+    Duration duration = const Duration(milliseconds: 450),
+  }) {
+    _hyPulseTimer?.cancel();
+    _hyFlag0 |= flag0Mask;
+    _hyFlag1 |= flag1Mask;
+    _hyFlag3 |= flag3Mask;
+    if (modeR != 0) _hyModeR = modeR;
+    _hyPulseTimer = Timer(duration, () {
+      _hyFlag0 &= ~flag0Mask;
+      _hyFlag1 &= ~flag1Mask;
+      _hyFlag3 &= ~flag3Mask;
+      _hyModeR = 0;
+    });
   }
 
   /// Envia um comando GPS `FH<` de 8 bytes repetido 6 vezes (~240ms) como no RxDrone
@@ -1817,12 +2313,27 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       rxId: _rxIdBytes,
     );
     final addr = InternetAddress(_resolvedDroneIp);
+    final fhPort = _protocolLocked ? _activeControlPort : 3456;
     for (int i = 0; i < 6; i++) {
-      sock.send(pkt, addr, _activeControlPort);
+      sock.send(pkt, addr, fhPort);
       _txCount++;
       await Future.delayed(const Duration(milliseconds: 40));
     }
     _emitDiagnostics();
+  }
+
+  void _sendCtpFlightControlHex(List<int> payload) {
+    if (_ctpSocket == null || _disposed) return;
+    final hex = payload
+        .map((b) => (b & 0xFF).toRadixString(16).padLeft(2, '0'))
+        .join();
+    _sendJieliCtp(
+      'FLIGHT_CONTROL',
+      L900ProtocolConfig.buildJieliCtpJson(
+        op: 'PUT',
+        param: {'data': hex},
+      ),
+    );
   }
 
   int _rssiToPercent(int rssi) {
@@ -1858,6 +2369,13 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _genericWakeupTimer = null;
     _autonomousTimer?.cancel();
     _autonomousTimer = null;
+    _hyPulseTimer?.cancel();
+    _hyPulseTimer = null;
+
+    try {
+      await _tcp6080Socket?.close();
+    } catch (_) {}
+    _tcp6080Socket = null;
 
     if (_ctpSocket != null) {
       try {
@@ -1930,6 +2448,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _telemetry = _telemetry.copyWith(
       isConnected: false,
       flightState: DroneFlightState.disconnected,
+      imuFailed: false,
+      magFailed: false,
+      baroFailed: false,
+      gpsFailed: false,
+      magCalibrationNeeded: false,
     );
     _emitTelemetry();
     _emitDiagnostics();
@@ -1942,14 +2465,20 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> takeoff() async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiUnlock,
-      L900ProtocolConfig.funcDataUnlock,
+    _pulseHyFlags(flag0Mask: 0x10, flag3Mask: 0x03);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag0: 0x10, flag3: 0x03),
     );
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiFlight,
-      L900ProtocolConfig.funcDataTakeoff,
-    );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiUnlock,
+        L900ProtocolConfig.funcDataUnlock,
+      );
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiFlight,
+        L900ProtocolConfig.funcDataTakeoff,
+      );
+    }
     _telemetry = _telemetry.copyWith(
       flightState: DroneFlightState.inFlight,
       isMotorsArmed: true,
@@ -1959,20 +2488,32 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> land() async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiFlight,
-      L900ProtocolConfig.funcDataLand,
+    _pulseHyFlags(flag0Mask: 0x10);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag0: 0x10),
     );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiFlight,
+        L900ProtocolConfig.funcDataLand,
+      );
+    }
     _telemetry = _telemetry.copyWith(flightState: DroneFlightState.landing);
     _emitTelemetry();
   }
 
   @override
   Future<void> triggerRth() async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiFlight,
-      L900ProtocolConfig.funcDataRth,
+    _pulseHyFlags(flag1Mask: 0x20);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag1: 0x20),
     );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiFlight,
+        L900ProtocolConfig.funcDataRth,
+      );
+    }
     _telemetry = _telemetry.copyWith(flightState: DroneFlightState.rthActive);
     _emitTelemetry();
   }
@@ -1985,10 +2526,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> emergencyStop() async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiFlight,
-      L900ProtocolConfig.funcDataStop,
+    _pulseHyFlags(flag1Mask: 0x40);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag1: 0x40),
     );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiFlight,
+        L900ProtocolConfig.funcDataStop,
+      );
+    }
     _telemetry = _telemetry.copyWith(
       flightState: DroneFlightState.emergencyStopped,
       isMotorsArmed: false,
@@ -1998,12 +2545,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> setHeadless(bool enabled) async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiFlight,
-      enabled
-          ? L900ProtocolConfig.funcDataHeadlessOn
-          : L900ProtocolConfig.funcDataHeadlessOff,
-    );
+    if (enabled) {
+      _hyFlag0 |= 0x20;
+    } else {
+      _hyFlag0 &= ~0x20;
+    }
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiFlight,
+        enabled
+            ? L900ProtocolConfig.funcDataHeadlessOn
+            : L900ProtocolConfig.funcDataHeadlessOff,
+      );
+    }
     _telemetry = _telemetry.copyWith(headlessMode: enabled);
     _emitTelemetry();
     _emitEvent(
@@ -2017,12 +2571,18 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> setGpsMode(bool enabled) async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiGpsHold,
-      enabled
-          ? L900ProtocolConfig.funcDataGpsOn
-          : L900ProtocolConfig.funcDataGpsOff,
+    _pulseHyFlags(flag1Mask: 0x04);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag1: 0x04),
     );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiGpsHold,
+        enabled
+            ? L900ProtocolConfig.funcDataGpsOn
+            : L900ProtocolConfig.funcDataGpsOff,
+      );
+    }
     _telemetry = _telemetry.copyWith(
       gpsModeEnabled: enabled,
       flightModeLabel: enabled ? 'GPS' : 'Indoor',
@@ -2043,18 +2603,30 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   @override
   Future<void> calibrateGyro() async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiCalib,
-      L900ProtocolConfig.funcDataCalibGyro,
+    _pulseHyFlags(flag1Mask: 0x01);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag1: 0x01),
     );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiCalib,
+        L900ProtocolConfig.funcDataCalibGyro,
+      );
+    }
   }
 
   @override
   Future<void> calibrateCompass() async {
-    await _sendFhCommandBurst(
-      L900ProtocolConfig.funcPosiCalib,
-      L900ProtocolConfig.funcDataCalibCompass,
+    _pulseHyFlags(flag1Mask: 0x02);
+    _sendCtpFlightControlHex(
+      L900ProtocolConfig.buildHyControlPacket(flag1: 0x02),
     );
+    if (!_protocolLocked || _activeControlProtocol == 'fh') {
+      await _sendFhCommandBurst(
+        L900ProtocolConfig.funcPosiCalib,
+        L900ProtocolConfig.funcDataCalibCompass,
+      );
+    }
   }
 
   @override

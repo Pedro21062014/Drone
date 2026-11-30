@@ -7,7 +7,6 @@ import '../../core/managers/smart_battery_rth_manager.dart';
 import '../../core/models/drone_telemetry.dart';
 import '../../core/models/flight_settings.dart';
 import '../../core/theme/dji_theme.dart';
-import '../widgets/calibration_dialog.dart';
 import '../widgets/minimap_radar_widget.dart';
 import '../widgets/settings_drawer.dart';
 import '../widgets/simulated_camera_feed.dart';
@@ -265,6 +264,68 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                           shadows: _hudShadow,
                         ),
                       ),
+                      if (t.imuFailed ||
+                          t.magFailed ||
+                          t.baroFailed ||
+                          t.gpsFailed ||
+                          t.magCalibrationNeeded) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: (t.imuFailed || t.magFailed || t.gpsFailed)
+                                ? DjiTheme.djiRed.withAlpha(200)
+                                : DjiTheme.djiYellow.withAlpha(210),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            t.imuFailed
+                                ? 'IMU!'
+                                : (t.magFailed
+                                    ? 'MAG!'
+                                    : (t.gpsFailed
+                                        ? 'GPS!'
+                                        : (t.baroFailed ? 'BARO!' : 'CAL MAG'))),
+                            style: TextStyle(
+                              color: (t.imuFailed || t.magFailed || t.gpsFailed)
+                                  ? Colors.white
+                                  : Colors.black,
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (ctrl.isRecordingFlightRecord) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: Colors.black45,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                                color: DjiTheme.djiGreen.withAlpha(160)),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.fiber_manual_record,
+                                  color: DjiTheme.djiGreen, size: 8),
+                              SizedBox(width: 3),
+                              Text(
+                                'LOG',
+                                style: TextStyle(
+                                  color: DjiTheme.djiGreen,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
 
                       const Spacer(),
 

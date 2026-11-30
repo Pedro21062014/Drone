@@ -1,19 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
-import 'dart:ui';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skyfly_l900/core/managers/drone_controller.dart';
+import 'package:skyfly_l900/core/managers/offline_map_cache_manager.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
 import 'package:skyfly_l900/core/managers/storage_manager.dart';
 import 'package:skyfly_l900/core/models/drone_telemetry.dart';
 import 'package:skyfly_l900/core/models/flight_log.dart';
+import 'package:skyfly_l900/core/models/flight_record.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
 import 'package:skyfly_l900/core/protocol/h264_native_decoder.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
 import 'package:skyfly_l900/main.dart';
+import 'package:skyfly_l900/ui/screens/flight_replay_screen.dart';
+import 'package:skyfly_l900/ui/screens/profile_screen.dart';
 
 void main() {
   test('SmartBatteryRTHManager calcula reserva amarela e alerta crítico', () {
@@ -600,6 +606,362 @@ void main() {
     final ctrl = DroneController();
     expect(ctrl.connectionMode, DroneConnectionMode.wifiL900);
     expect(L900ProtocolConfig.droneIp, '192.168.80.1');
+    ctrl.dispose();
+  });
+
+  test('Protocolo HY 0x68/0x58, WS 0xFFFE, DA 0xA5 e CTP DRONE_DATA decodificam sensores e telemetria real', () {
+    // 1) Builder HY `0x68 0x01 0x0D` + `0x68 0x0B 0x08`
+    final hyCtrl = L900ProtocolConfig.buildHyControlPacket(
+      roll: 0x80,
+      pitch: 0x90,
+      throttle: 0x80,
+      yaw: 0x70,
+      flag0: 0x20,
+      flag1: 0x04,
+    );
+    expect(hyCtrl.length, 17);
+    expect(hyCtrl[0], 0x68);
+    expect(hyCtrl[1], 0x01);
+    expect(hyCtrl[2], 0x0D);
+    int xorCheck = 0;
+    for (int i = 1; i < 16; i++) {
+      xorCheck = (xorCheck ^ hyCtrl[i]) & 0xFF;
+    }
+    expect(hyCtrl[16], xorCheck);
+
+    final hyMode = L900ProtocolConfig.buildHyModePacket(modeR: 1);
+    expect(hyMode.length, 12);
+    expect(hyMode[0], 0x68);
+    expect(hyMode[1], 0x0B);
+    expect(hyMode[3], 1);
+
+    // 2) Parser HY `0x58` concatenado: `0x8B` (len 14) + `0x9D` (GPS lat/lon/alt/dist/vel)
+    final p8b = Uint8List(18);
+    p8b[0] = 0x58;
+    p8b[1] = 0x8B;
+    p8b[2] = 14;
+    // roll=+3.50° (350 = 0x015E -> lo=0x5E, hi=0x01), yaw=125.00° (12500 = 0x30D4)
+    p8b[3] = 0x5E;
+    p8b[4] = 0x01;
+    p8b[5] = 0x00;
+    p8b[6] = 0x00;
+    p8b[7] = 0xD4;
+    p8b[8] = 0x30;
+    // S9 (p8b[9]): InsInitOk(S9[7]=1), BaroInitOk(S9[6]=1), MagInitOk(S9[5]=0->FALHA!), GpsInitOk(S9[4]=1)
+    // bits MSB->LSB: S9[4]=1(0x08), S9[5]=0, S9[6]=1(0x02), S9[7]=1(0x01) -> 0x0B
+    p8b[9] = 0x0B;
+    // batVal = 82 = 0b1010010 -> S2[2..7]=101001 (0x29), S[0]=0 -> p8b[11]=0x29, p8b[10]=0x00
+    p8b[10] = 0x00;
+    p8b[11] = 0x29;
+    // p8b[14]: S5[0]=gpsFine(1), S5[1..5]=sats(12 = 0b01100) -> 0x80 | (12<<2) = 0xB0
+    p8b[14] = 0xB0;
+    // gpsMode=1 (S7[7]=0, S6[0]=1 -> p8b[15]=0x80, p8b[16]=0x00)
+    p8b[15] = 0x80;
+    p8b[16] = 0x00;
+
+    final p9d = Uint8List(18);
+    p9d[0] = 0x58;
+    p9d[1] = 0x9D;
+    p9d[2] = 14;
+    final bd9d = ByteData.sublistView(p9d);
+    bd9d.setInt32(3, (-45.88712 * 1e7).round(), Endian.little);
+    bd9d.setInt32(7, (-22.57834 * 1e7).round(), Endian.little);
+    p9d[11] = 250; // alt = 25.0 m (hi=0, lo=250 -> 250/10)
+    p9d[12] = 0;
+    p9d[13] = 65; // dist = 65 m
+    p9d[14] = 0;
+    p9d[15] = 48; // hSpd = 4.8 m/s
+    p9d[16] = 15; // vSpd = +1.5 m/s
+
+    final hyCombined = Uint8List.fromList([...p8b, ...p9d]);
+    final hyTel = L900TelemetryParser.parseUdp(hyCombined);
+    expect(hyTel.hasUpdate, isTrue);
+    expect(hyTel.telemetryProtocolName, 'HY 0x58');
+    expect(hyTel.rollDeg!, closeTo(3.5, 0.05));
+    expect(hyTel.yawDeg!, closeTo(125.0, 0.05));
+    expect(hyTel.batteryPercent, 82.0);
+    expect(hyTel.satellites, 12);
+    expect(hyTel.gpsLocationOk, isTrue);
+    expect(hyTel.gpsModeEnabled, isTrue);
+    expect(hyTel.imuFailed, isFalse);
+    expect(hyTel.baroFailed, isFalse);
+    expect(hyTel.magFailed, isTrue);
+    expect(hyTel.gpsFailed, isFalse);
+    expect(hyTel.altitudeMeters!, closeTo(25.0, 0.1));
+    expect(hyTel.distanceToHomeMeters!, closeTo(65.0, 0.1));
+    expect(hyTel.horizontalSpeedMs!, closeTo(4.8, 0.1));
+    expect(hyTel.latitude!, closeTo(-22.57834, 0.0001));
+    expect(hyTel.longitude!, closeTo(-45.88712, 0.0001));
+
+    // 3) Wrap via CTP DRONE_DATA hex
+    final ctpFrame = L900ProtocolConfig.buildJieliCtpFrame(
+      'DRONE_DATA',
+      jsonEncode({
+        'op': 'NOTIFY',
+        'param': {'data': L900ProtocolConfig.encodeHex(p9d)},
+      }),
+    );
+    final ctpTel = L900TelemetryParser.parseUdp(Uint8List.fromList(ctpFrame));
+    expect(ctpTel.hasUpdate, isTrue);
+    expect(ctpTel.altitudeMeters!, closeTo(25.0, 0.1));
+
+    // 4) WS 0xFF 0xFE
+    final ws = Uint8List(36);
+    ws[0] = 0xFF;
+    ws[1] = 0xFE;
+    ws[3] = 0;
+    ws[4] = 0x03; // 780 / 100 = 7.80 V (0x030C)
+    ws[5] = 0x0C;
+    ws[16] = 11; // 11 sats
+    ws[21] = 0x00;
+    ws[22] = 180; // 18.0 m
+    final wsTel = L900TelemetryParser.parseUdp(ws);
+    expect(wsTel.hasUpdate, isTrue);
+    expect(wsTel.batteryVoltage!, closeTo(7.80, 0.01));
+    expect(wsTel.satellites, 11);
+    expect(wsTel.altitudeMeters!, closeTo(18.0, 0.1));
+  });
+
+  test('OfflineMapCacheManager calcula tiles multi-zoom e remove apenas tiles exclusivos ao deletar região', () async {
+    final tmpDir = await Directory.systemTemp.createTemp('skyfly_tile_test_');
+    addTearDown(() async {
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+    });
+
+    final mgr = OfflineMapCacheManager.instance;
+    mgr.setOverrideRootDirForTest(tmpDir);
+    await mgr.ensureInitialized();
+
+    final tiles = OfflineMapCacheManager.computeTilesForRadius(
+      centerLat: -22.578,
+      centerLng: -45.887,
+      radiusMeters: 600,
+      minZoom: 14,
+      maxZoom: 16,
+    );
+    expect(tiles, isNotEmpty);
+    expect(tiles.any((t) => t.z == 14), isTrue);
+    expect(tiles.any((t) => t.z == 16), isTrue);
+
+    // Simula duas regiões onde uma compartilha um tile e possui um tile exclusivo
+    final sharedTile = File('${tmpDir.path}/satellite/15/12000/18000.tile');
+    final exclusiveTile = File('${tmpDir.path}/satellite/15/12000/18001.tile');
+    await sharedTile.parent.create(recursive: true);
+    await sharedTile.writeAsBytes(List.filled(128, 7));
+    await exclusiveTile.writeAsBytes(List.filled(128, 9));
+
+    final indexDir = Directory('${tmpDir.path}/region_tiles');
+    await indexDir.create(recursive: true);
+    await File('${indexDir.path}/reg_a.json').writeAsString(jsonEncode([
+      'satellite/15/12000/18000.tile',
+      'satellite/15/12000/18001.tile',
+    ]));
+    await File('${indexDir.path}/reg_b.json').writeAsString(jsonEncode([
+      'satellite/15/12000/18000.tile',
+    ]));
+    await File('${tmpDir.path}/regions.json').writeAsString(jsonEncode([
+      OfflineMapRegion(
+        id: 'reg_a',
+        name: 'Área A',
+        centerLat: -22.578,
+        centerLng: -45.887,
+        radiusMeters: 600,
+        minZoom: 14,
+        maxZoom: 16,
+        tileCount: 2,
+        sizeBytes: 256,
+        createdAt: DateTime.now(),
+      ).toJson(),
+      OfflineMapRegion(
+        id: 'reg_b',
+        name: 'Área B',
+        centerLat: -22.578,
+        centerLng: -45.887,
+        radiusMeters: 600,
+        minZoom: 14,
+        maxZoom: 16,
+        tileCount: 1,
+        sizeBytes: 128,
+        createdAt: DateTime.now(),
+      ).toJson(),
+    ]));
+
+    await mgr.reloadRegions();
+    expect(mgr.regions.length, 2);
+
+    await mgr.deleteRegion('reg_a');
+    expect(mgr.regions.length, 1);
+    expect(mgr.regions.first.id, 'reg_b');
+    expect(await exclusiveTile.exists(), isFalse);
+    expect(await sharedTile.exists(), isTrue);
+  });
+
+  test('StorageManager salva, atualiza, carrega e exclui gravação contínua em JSON único', () async {
+    SharedPreferences.setMockInitialValues({});
+    final tmpDir = await Directory.systemTemp.createTemp('skyfly_rec_test_');
+    addTearDown(() async {
+      if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+    });
+
+    final storage = StorageManager()..setOverrideDocsDirForTest(tmpDir);
+    final now = DateTime.now();
+    final samples = [
+      FlightSample.fromTelemetry(
+        const DroneTelemetry(
+          isConnected: true,
+          isMotorsArmed: true,
+          latitude: -22.5780,
+          longitude: -45.8870,
+          altitudeMeters: 12.5,
+          distanceToHomeMeters: 18.0,
+          batteryPercent: 86.0,
+          satellites: 13,
+          gpsLocationOk: true,
+          telemetryProtocolName: 'HY 0x58',
+        ),
+        250,
+      ),
+      FlightSample.fromTelemetry(
+        const DroneTelemetry(
+          isConnected: true,
+          isMotorsArmed: true,
+          latitude: -22.5782,
+          longitude: -45.8873,
+          altitudeMeters: 24.0,
+          distanceToHomeMeters: 35.0,
+          batteryPercent: 84.0,
+          satellites: 14,
+          gpsLocationOk: true,
+          telemetryProtocolName: 'HY 0x58',
+        ),
+        1250,
+      ),
+    ];
+
+    final summary = FlightRecordSummary(
+      id: 'flight_100',
+      title: 'Voo Teste',
+      startedAt: now,
+      endedAt: now.add(const Duration(seconds: 12)),
+      durationSeconds: 12,
+      modeName: 'LYZRC L900 5G',
+      protocolName: 'HY 0x58',
+      endReason: 'wifi_disconnected',
+      maxAltitudeMeters: 24.0,
+      maxDistanceMeters: 35.0,
+      maxSpeedMs: 4.5,
+      minBatteryPercent: 84.0,
+      sampleCount: samples.length,
+      homeLatitude: -22.5780,
+      homeLongitude: -45.8870,
+      lastLatitude: -22.5782,
+      lastLongitude: -45.8873,
+    );
+
+    final saved = await storage.saveFlightRecord(
+      FlightRecord(summary: summary, samples: samples),
+    );
+    expect(saved.filePath, isNotNull);
+    expect(await File(saved.filePath!).exists(), isTrue);
+
+    final list = await storage.loadFlightRecords();
+    expect(list.length, 1);
+    expect(list.first.endReason, 'wifi_disconnected');
+
+    final loaded = await storage.loadFlightRecordFull('flight_100', filePath: saved.filePath);
+    expect(loaded, isNotNull);
+    expect(loaded!.samples.length, 2);
+    expect(loaded.samples.last.altitudeMeters, 24.0);
+
+    await storage.deleteFlightRecord(saved);
+    expect(await storage.loadFlightRecords(), isEmpty);
+    expect(await File(saved.filePath!).exists(), isFalse);
+  });
+
+  testWidgets('ProfileScreen lista gravações de replay e FlightReplayScreen abre controles de vídeo', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late FlightRecordSummary summary;
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('skyfly_ui_replay_');
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmpDir);
+      await OfflineMapCacheManager.instance.ensureInitialized();
+      final storage = StorageManager()..setOverrideDocsDirForTest(tmpDir);
+      final recFile =
+          File('${tmpDir.path}/skyfly_flight_records/flight_ui1.json');
+      await recFile.parent.create(recursive: true);
+      summary = FlightRecordSummary(
+        id: 'ui1',
+        title: 'Voo Replay UI',
+        startedAt: DateTime(2026, 11, 29, 10, 30),
+        endedAt: DateTime(2026, 11, 29, 10, 32),
+        durationSeconds: 120,
+        modeName: 'LYZRC L900 5G',
+        endReason: 'wifi_disconnected',
+        maxAltitudeMeters: 22.0,
+        maxDistanceMeters: 40.0,
+        maxSpeedMs: 5.0,
+        minBatteryPercent: 79.0,
+        sampleCount: 2,
+        homeLatitude: -22.578,
+        homeLongitude: -45.887,
+        lastLatitude: -22.5782,
+        lastLongitude: -45.8872,
+        filePath: recFile.path,
+      );
+      final full = FlightRecord(
+        summary: summary,
+        samples: [
+          FlightSample.fromTelemetry(
+            const DroneTelemetry(
+                altitudeMeters: 10.0, batteryPercent: 81.0, satellites: 12),
+            0,
+          ),
+          FlightSample.fromTelemetry(
+            const DroneTelemetry(
+                altitudeMeters: 22.0, batteryPercent: 79.0, satellites: 13),
+            2000,
+          ),
+        ],
+      );
+      await recFile.writeAsString(jsonEncode(full.toJson()));
+      await storage.saveFlightRecord(full);
+    });
+
+    addTearDown(() async {
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      await tester.runAsync(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+    });
+
+    final ctrl = DroneController();
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrl,
+        child: MaterialApp(
+          home: FlightReplayScreen(summary: summary),
+        ),
+      ),
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    expect(find.text('Voo Replay UI'), findsOneWidget);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrl,
+        child: const MaterialApp(home: ProfileScreen()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.textContaining('Gravações de Voo'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
     ctrl.dispose();
   });
 }

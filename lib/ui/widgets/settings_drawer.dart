@@ -393,6 +393,7 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
 
   Widget _buildTransmissionTab(FlightSettings s) {
     final diag = widget.controller.diagnostics;
+    final t = widget.controller.telemetry;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -432,15 +433,29 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                 style: const TextStyle(color: Colors.white70, fontSize: 11),
               ),
               Text(
-                'TX: ${diag.packetsSent} pkts  |  RX: ${diag.packetsReceived} pkts  |  Vídeo: ${diag.videoPacketsReceived} pkts (${diag.decodedFrames} frames)',
+                'TX: ${diag.packetsSent} pkts  |  RX: ${diag.packetsReceived} (${diag.rawTelemetryPackets} tel)  |  Vídeo: ${diag.videoPacketsReceived} (${diag.decodedFrames} frames)',
                 style: const TextStyle(color: Colors.white60, fontSize: 11),
               ),
               Text(
-                'Família: ${diag.detectedFamily}  |  Stream: ${diag.activeVideoTransport}',
+                'Protocolo Tel: ${diag.telemetryProtocol}  |  Stream: ${diag.activeVideoTransport}',
                 style: const TextStyle(color: Colors.white54, fontSize: 10.5),
               ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  _sensorChip('IMU', !t.imuFailed),
+                  _sensorChip('Bússola', !t.magFailed && !t.magCalibrationNeeded,
+                      warn: t.magCalibrationNeeded && !t.magFailed),
+                  _sensorChip('Barômetro', !t.baroFailed),
+                  _sensorChip('GPS', !t.gpsFailed, warn: t.gpsModeEnabled && !t.gpsLocationOk),
+                  if (t.rcBatteryPercent >= 0)
+                    _sensorChip('RC ${t.rcBatteryPercent.round()}%', true),
+                ],
+              ),
               if (diag.savedDefaultLabel.isNotEmpty) ...[
-                const SizedBox(height: 4),
+                const SizedBox(height: 6),
                 Row(
                   children: [
                     Expanded(
@@ -466,6 +481,34 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                       ),
                     ),
                   ],
+                ),
+              ],
+              if (diag.recentRxHex.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Pacotes RX recentes (Hex):',
+                  style: TextStyle(color: Colors.white54, fontSize: 10.5),
+                ),
+                const SizedBox(height: 4),
+                Container(
+                  width: double.infinity,
+                  constraints: const BoxConstraints(maxHeight: 96),
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: Colors.black38,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: SingleChildScrollView(
+                    child: Text(
+                      diag.recentRxHex.join('\n'),
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontFamily: 'monospace',
+                        fontSize: 9.5,
+                        height: 1.3,
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ],
@@ -601,6 +644,24 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
     );
   }
 
+  Widget _sensorChip(String label, bool ok, {bool warn = false}) {
+    final color = !ok
+        ? DjiTheme.djiRed
+        : (warn ? DjiTheme.djiYellow : DjiTheme.djiGreen);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withAlpha(32),
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: color.withAlpha(140)),
+      ),
+      child: Text(
+        '$label: ${!ok ? "FALHA" : (warn ? "ATENÇÃO" : "OK")}',
+        style: TextStyle(color: color, fontSize: 9.5, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+
   Widget _buildAboutTab() {
     return const Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -615,7 +676,7 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
         ListTile(
           contentPadding: EdgeInsets.zero,
           title: Text('App Version', style: TextStyle(fontSize: 12.5)),
-          trailing: Text('SkyFly L900 v1.0.16',
+          trailing: Text('SkyFly L900 v1.0.17',
               style: TextStyle(color: Colors.white60, fontSize: 12)),
         ),
         ListTile(

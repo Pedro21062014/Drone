@@ -4,6 +4,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import '../../core/managers/drone_controller.dart';
+import '../../core/managers/offline_map_cache_manager.dart';
 import '../../core/models/drone_telemetry.dart';
 import '../../core/theme/dji_theme.dart';
 import '../widgets/simulated_camera_feed.dart';
@@ -39,9 +40,11 @@ class WaypointsMapScreen extends StatelessWidget {
             ),
             children: [
               TileLayer(
-                urlTemplate:
-                    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+                urlTemplate: OfflineMapCacheManager.satelliteUrlTemplate,
                 userAgentPackageName: 'com.skyfly.l900',
+                tileProvider: CachedSatelliteTileProvider(
+                  layerKey: OfflineMapCacheManager.satelliteLayerKey,
+                ),
               ),
               if (wps.length >= 2)
                 PolylineLayer(

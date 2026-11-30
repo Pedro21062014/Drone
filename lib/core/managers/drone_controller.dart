@@ -6,6 +6,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import '../models/drone_telemetry.dart';
 import '../models/flight_log.dart';
+import '../models/flight_record.dart';
 import '../models/flight_settings.dart';
 import '../models/waypoint_model.dart';
 import '../protocol/drone_protocol_adapter.dart';
@@ -60,14 +61,30 @@ class DroneController extends ChangeNotifier {
   final List<WaypointItem> _waypoints = [];
   int? _selectedWaypointIndex;
 
-  // Álbum & Logs
+  // Álbum, Logs & Gravação Contínua de Telemetria (JSON único por sessão)
   List<FlightLogEntry> _flightLogs = [];
+  List<FlightRecordSummary> _flightRecords = [];
   List<CapturedMediaItem> _mediaItems = [];
   LatLng? _lastKnownDroneLatLng;
   LatLng? _userLocation;
   bool _locationPermissionGranted = false;
   bool _disposed = false;
   DateTime? _flightStartTime;
+
+  Timer? _flightSampleTimer;
+  String? _activeFlightId;
+  DateTime? _activeFlightStartedAt;
+  final List<FlightSample> _activeFlightSamples = [];
+  bool _flightHasRealData = false;
+  double _recMaxAlt = 0;
+  double _recMaxDist = 0;
+  double _recMaxSpeed = 0;
+  double _recMinBat = 100;
+  double _recHomeLat = 0;
+  double _recHomeLng = 0;
+  String? _activeFlightPath;
+  bool _isFinalizingFlightRecord = false;
+  int _flushCounter = 0;
 
   void _safeNotify() {
     if (!_disposed) {
@@ -93,6 +110,9 @@ class DroneController extends ChangeNotifier {
   List<WaypointItem> get waypoints => List.unmodifiable(_waypoints);
   int? get selectedWaypointIndex => _selectedWaypointIndex;
   List<FlightLogEntry> get flightLogs => List.unmodifiable(_flightLogs);
+  List<FlightRecordSummary> get flightRecords => List.unmodifiable(_flightRecords);
+  bool get isRecordingFlightRecord => _activeFlightId != null && _flightHasRealData;
+  int get activeFlightSampleCount => _activeFlightSamples.length;
   List<CapturedMediaItem> get mediaItems => List.unmodifiable(_mediaItems);
   LatLng? get lastKnownDroneLatLng => _lastKnownDroneLatLng;
   LatLng? get userLocation => _userLocation;
@@ -154,6 +174,7 @@ class DroneController extends ChangeNotifier {
 
   Future<void> _initStorage() async {
     _flightLogs = await _storage.loadFlightLogs();
+    _flightRecords = await _storage.loadFlightRecords();
     _mediaItems = await _storage.loadMedia();
     final lastLoc = await _storage.loadLastKnownDroneLocation();
     if (_disposed) return;
@@ -199,8 +220,12 @@ class DroneController extends ChangeNotifier {
       final udp = _adapter as L900UdpAdapter;
       udp.updateHdPreference(_settings.hdVideoDefinition);
       _diagSub = udp.diagnosticsStream.listen((d) {
+        final wasDisconnected = _diagnostics.wifiDisconnected;
         _diagnostics = d;
-        notifyListeners();
+        if (d.wifiDisconnected && !wasDisconnected) {
+          unawaited(_autoEndOnWifiDisconnect());
+        }
+        _safeNotify();
       });
     } else if (_adapter is SimulatorDroneAdapter) {
       (_adapter as SimulatorDroneAdapter)
@@ -211,9 +236,22 @@ class DroneController extends ChangeNotifier {
     if (_disposed) return ok;
     if (ok) {
       _startControlLoop();
+      _startFlightRecordSession();
     }
     _safeNotify();
     return ok;
+  }
+
+  Future<void> _autoEndOnWifiDisconnect() async {
+    _controlLoopTimer?.cancel();
+    _rthCountdownTimer?.cancel();
+    _followMeTimer?.cancel();
+    if (_isRecordingLocal) {
+      await _finalizeRecording();
+    }
+    await _saveFlightLogIfNeeded();
+    await _finalizeFlightRecord(endReason: 'wifi_disconnected');
+    _safeNotify();
   }
 
   Future<bool> reconnect() async {
@@ -242,6 +280,7 @@ class DroneController extends ChangeNotifier {
       await _finalizeRecording();
     }
     await _saveFlightLogIfNeeded();
+    await _finalizeFlightRecord(endReason: 'manual_disconnect');
     await _adapter.disconnect();
     notifyListeners();
   }
@@ -303,6 +342,15 @@ class DroneController extends ChangeNotifier {
     _telemetry = t;
     _lastKnownDroneLatLng = LatLng(t.latitude, t.longitude);
 
+    if (t.isConnected &&
+        (_connectionMode == DroneConnectionMode.simulator ||
+            _diagnostics.rawTelemetryPackets > 0 ||
+            _diagnostics.decodedFrames > 0 ||
+            t.isMotorsArmed ||
+            t.telemetryProtocolName.isNotEmpty)) {
+      _flightHasRealData = true;
+    }
+
     if (t.isMotorsArmed) {
       _flightStartTime ??= DateTime.now();
       if (t.altitudeMeters > _flightMaxAlt) _flightMaxAlt = t.altitudeMeters;
@@ -330,6 +378,163 @@ class DroneController extends ChangeNotifier {
     }
 
     notifyListeners();
+  }
+
+  void _startFlightRecordSession() {
+    _flightSampleTimer?.cancel();
+    final now = DateTime.now();
+    _activeFlightId = now.millisecondsSinceEpoch.toString();
+    _activeFlightStartedAt = now;
+    _activeFlightSamples.clear();
+    _flightHasRealData = _connectionMode == DroneConnectionMode.simulator;
+    _recMaxAlt = 0;
+    _recMaxDist = 0;
+    _recMaxSpeed = 0;
+    _recMinBat = 100;
+    _recHomeLat = _telemetry.homeLatitude;
+    _recHomeLng = _telemetry.homeLongitude;
+    _activeFlightPath = null;
+    _isFinalizingFlightRecord = false;
+    _flushCounter = 0;
+
+    // Captura contínua em 4 Hz (a cada 250 ms) gravada em um único JSON por voo
+    _flightSampleTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => _captureFlightSample(),
+    );
+  }
+
+  void _captureFlightSample() {
+    if (_disposed || _activeFlightId == null || _activeFlightStartedAt == null) {
+      return;
+    }
+    final t = _telemetry;
+    if (!t.isConnected) return;
+    if (!_flightHasRealData &&
+        _connectionMode != DroneConnectionMode.simulator &&
+        _diagnostics.rawTelemetryPackets == 0 &&
+        _diagnostics.decodedFrames == 0 &&
+        !t.isMotorsArmed) {
+      return;
+    }
+    _flightHasRealData = true;
+    if (_activeFlightSamples.length >= 28800) return;
+
+    final elapsedMs = DateTime.now()
+        .difference(_activeFlightStartedAt!)
+        .inMilliseconds;
+    final sample = FlightSample.fromTelemetry(t, elapsedMs);
+    _activeFlightSamples.add(sample);
+
+    if (t.altitudeMeters > _recMaxAlt) _recMaxAlt = t.altitudeMeters;
+    if (t.distanceToHomeMeters > _recMaxDist) {
+      _recMaxDist = t.distanceToHomeMeters;
+    }
+    if (t.horizontalSpeedMs > _recMaxSpeed) _recMaxSpeed = t.horizontalSpeedMs;
+    if (t.batteryPercent > 0 && t.batteryPercent < _recMinBat) {
+      _recMinBat = t.batteryPercent;
+    }
+    if (t.homeLatitude != 0.0 || t.homeLongitude != 0.0) {
+      _recHomeLat = t.homeLatitude;
+      _recHomeLng = t.homeLongitude;
+    }
+
+    _flushCounter++;
+    // Flush periódico a cada ~5s (20 amostras @ 4 Hz) no MESMO arquivo JSON único
+    if (_flushCounter % 20 == 0 && _activeFlightSamples.length >= 4) {
+      unawaited(_flushActiveFlightRecord(endReason: 'recording_active'));
+    }
+  }
+
+  FlightRecord _buildCurrentFlightRecord(String endReason) {
+    final startedAt = _activeFlightStartedAt ?? DateTime.now();
+    final endedAt = DateTime.now();
+    final durSec = endedAt.difference(startedAt).inSeconds.clamp(1, 86400);
+    final last = _activeFlightSamples.isNotEmpty
+        ? _activeFlightSamples.last
+        : FlightSample.fromTelemetry(_telemetry, durSec * 1000);
+    final hh = startedAt.hour.toString().padLeft(2, '0');
+    final mm = startedAt.minute.toString().padLeft(2, '0');
+    final dd = startedAt.day.toString().padLeft(2, '0');
+    final mo = startedAt.month.toString().padLeft(2, '0');
+    final modeLabel = _connectionMode == DroneConnectionMode.simulator
+        ? 'Simulador L900'
+        : 'LYZRC L900 5G';
+    final summary = FlightRecordSummary(
+      id: _activeFlightId ?? startedAt.millisecondsSinceEpoch.toString(),
+      title: 'Voo $dd/$mo $hh:$mm',
+      startedAt: startedAt,
+      endedAt: endedAt,
+      durationSeconds: durSec,
+      modeName: modeLabel,
+      protocolName: _telemetry.telemetryProtocolName.isNotEmpty
+          ? _telemetry.telemetryProtocolName
+          : _diagnostics.telemetryProtocol,
+      endReason: endReason,
+      maxAltitudeMeters: _recMaxAlt,
+      maxDistanceMeters: _recMaxDist,
+      maxSpeedMs: _recMaxSpeed,
+      minBatteryPercent: _recMinBat,
+      sampleCount: _activeFlightSamples.length,
+      homeLatitude: _recHomeLat,
+      homeLongitude: _recHomeLng,
+      lastLatitude: last.latitude,
+      lastLongitude: last.longitude,
+      filePath: _activeFlightPath,
+    );
+    return FlightRecord(
+      summary: summary,
+      samples: List<FlightSample>.from(_activeFlightSamples),
+    );
+  }
+
+  Future<void> _flushActiveFlightRecord({required String endReason}) async {
+    if (_activeFlightId == null || _activeFlightSamples.isEmpty) return;
+    final rec = _buildCurrentFlightRecord(endReason);
+    final saved = await _storage.saveFlightRecord(rec);
+    _activeFlightPath = saved.filePath;
+    _flightRecords = await _storage.loadFlightRecords();
+    _safeNotify();
+  }
+
+  Future<void> _finalizeFlightRecord({required String endReason}) async {
+    if (_isFinalizingFlightRecord || _activeFlightId == null) return;
+    _isFinalizingFlightRecord = true;
+    _flightSampleTimer?.cancel();
+    _flightSampleTimer = null;
+    try {
+      if (_flightHasRealData && _activeFlightSamples.isNotEmpty) {
+        // Captura amostra final exata no instante do término
+        if (_activeFlightStartedAt != null) {
+          final elapsedMs = DateTime.now()
+              .difference(_activeFlightStartedAt!)
+              .inMilliseconds;
+          _activeFlightSamples.add(
+            FlightSample.fromTelemetry(_telemetry, elapsedMs),
+          );
+        }
+        await _flushActiveFlightRecord(endReason: endReason);
+      }
+    } finally {
+      _activeFlightId = null;
+      _activeFlightStartedAt = null;
+      _activeFlightSamples.clear();
+      _flightHasRealData = false;
+      _activeFlightPath = null;
+      _isFinalizingFlightRecord = false;
+    }
+  }
+
+  Future<FlightRecord?> loadFullFlightRecord(FlightRecordSummary summary) {
+    return _storage.loadFlightRecordFull(summary.id, filePath: summary.filePath);
+  }
+
+  Future<void> deleteFlightRecord(String id) async {
+    final idx = _flightRecords.indexWhere((r) => r.id == id);
+    if (idx == -1) return;
+    await _storage.deleteFlightRecord(_flightRecords[idx]);
+    _flightRecords = await _storage.loadFlightRecords();
+    _safeNotify();
   }
 
   void _startAutoRthCountdown() {
@@ -633,6 +838,7 @@ class DroneController extends ChangeNotifier {
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();
     _recordingTimer?.cancel();
+    _flightSampleTimer?.cancel();
     _telemetrySub?.cancel();
     _videoSub?.cancel();
     _eventSub?.cancel();

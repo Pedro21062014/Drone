@@ -4,31 +4,94 @@ import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import '../../core/managers/drone_controller.dart';
+import '../../core/managers/offline_map_cache_manager.dart';
+import '../../core/models/flight_record.dart';
 import '../../core/theme/dji_theme.dart';
+import 'flight_replay_screen.dart';
 
-/// Perfil do Piloto, Logs de Voo e "Find My Drone" (Seção 6 do PDF DJI Fly).
-class ProfileScreen extends StatelessWidget {
+/// Perfil do Piloto, Replay Contínuo de Telemetria (JSON Único), Regiões Offline e "Find My Drone".
+class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
+
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> {
+  bool _satellite = true;
+
+  @override
+  void initState() {
+    super.initState();
+    OfflineMapCacheManager.instance.ensureInitialized();
+  }
+
+  Future<void> _confirmDeleteRecord(
+    BuildContext context,
+    DroneController ctrl,
+    FlightRecordSummary rec,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        backgroundColor: DjiTheme.surfaceDark,
+        title: const Text('Excluir gravação de voo?'),
+        content: Text(
+          'Remover "${rec.title}" (${rec.sampleCount} amostras) do dispositivo?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: DjiTheme.djiRed),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Excluir'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await ctrl.deleteFlightRecord(rec.id);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final ctrl = context.watch<DroneController>();
+    final records = ctrl.flightRecords;
     final logs = ctrl.flightLogs;
-    final totalSec = logs.fold<int>(0, (acc, e) => acc + e.durationSeconds);
+
+    final totalCount = records.isNotEmpty ? records.length : logs.length;
+    final totalSec = records.isNotEmpty
+        ? records.fold<int>(0, (acc, e) => acc + e.durationSeconds)
+        : logs.fold<int>(0, (acc, e) => acc + e.durationSeconds);
     final totalMin = (totalSec / 60).round();
+    final lastDist = records.isNotEmpty
+        ? records.first.maxDistanceMeters.round()
+        : (logs.isNotEmpty ? logs.first.maxDistanceMeters.round() : 0);
+
     final lastPos = ctrl.lastKnownDroneLatLng ??
         LatLng(ctrl.telemetry.latitude, ctrl.telemetry.longitude);
 
     return Scaffold(
       appBar: AppBar(
         backgroundColor: DjiTheme.surfaceDark,
-        title: const Text('Perfil & Encontrar meu Drone',
+        title: const Text('Perfil, Replay de Voo & Find My Drone',
             style: TextStyle(fontSize: 16)),
+        actions: [
+          IconButton(
+            tooltip: 'Alternar Satélite / Mapa',
+            icon: Icon(_satellite ? Icons.satellite : Icons.map_outlined),
+            onPressed: () => setState(() => _satellite = !_satellite),
+          ),
+        ],
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Cartão de Estatísticas
+          // 1. Cartão de Estatísticas
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
@@ -39,27 +102,22 @@ class ProfileScreen extends StatelessWidget {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
-                _StatItem('Voos', '${logs.length}'),
+                _StatItem('Voos', '$totalCount'),
                 _StatItem('Tempo', '$totalMin min'),
-                _StatItem(
-                  'Última Dist.',
-                  logs.isNotEmpty
-                      ? '${logs.first.maxDistanceMeters.round()} m'
-                      : '0 m',
-                ),
+                _StatItem('Última Dist.', '$lastDist m'),
               ],
             ),
           ),
           const SizedBox(height: 16),
 
-          // Find My Drone (Mapa da última coordenada GPS salva)
+          // 2. Find My Drone (Offline-first Satellite)
           const Text(
             'Find My Drone (Última Coordenada GPS Salva)',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
           ),
           const SizedBox(height: 8),
           Container(
-            height: 200,
+            height: 190,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(14),
               border: Border.all(color: Colors.white24),
@@ -69,9 +127,15 @@ class ProfileScreen extends StatelessWidget {
               options: MapOptions(initialCenter: lastPos, initialZoom: 16.5),
               children: [
                 TileLayer(
-                  urlTemplate:
-                      'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+                  urlTemplate: _satellite
+                      ? OfflineMapCacheManager.satelliteUrlTemplate
+                      : OfflineMapCacheManager.streetUrlTemplate,
                   userAgentPackageName: 'com.skyfly.l900',
+                  tileProvider: CachedSatelliteTileProvider(
+                    layerKey: _satellite
+                        ? OfflineMapCacheManager.satelliteLayerKey
+                        : OfflineMapCacheManager.streetLayerKey,
+                  ),
                 ),
                 MarkerLayer(
                   markers: [
@@ -87,28 +151,162 @@ class ProfileScreen extends StatelessWidget {
               ],
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           Text(
             'Coordenadas: ${lastPos.latitude.toStringAsFixed(6)}, ${lastPos.longitude.toStringAsFixed(6)}',
             style: const TextStyle(color: DjiTheme.textSecondary, fontSize: 12),
           ),
           const SizedBox(height: 18),
 
-          // Histórico de Voos
-          const Text(
-            'Registros de Voo (Flight Logs)',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+          // 3. Gravações de Telemetria (JSON Único Contínuo + Replay estilo vídeo)
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Gravações de Voo (Replay Telemetria JSON)',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                ),
+              ),
+              if (ctrl.isRecordingFlightRecord)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: DjiTheme.djiGreen.withAlpha(40),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: DjiTheme.djiGreen),
+                  ),
+                  child: Text(
+                    'REC ${ctrl.activeFlightSampleCount} pts',
+                    style: const TextStyle(
+                      color: DjiTheme.djiGreen,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: 8),
-          if (logs.isEmpty)
-            const Text('Nenhum voo registrado ainda.',
-                style: TextStyle(color: DjiTheme.textSecondary))
+          if (records.isEmpty)
+            const Text(
+              'Nenhuma gravação contínua salva ainda. Conecte ao drone ou simulador para gravar automaticamente.',
+              style: TextStyle(color: DjiTheme.textSecondary, fontSize: 12),
+            )
           else
+            ...records.map(
+              (rec) => Card(
+                color: DjiTheme.surfaceDark,
+                child: ListTile(
+                  leading: const Icon(Icons.play_circle_fill,
+                      color: DjiTheme.primaryBlue, size: 30),
+                  title: Text(
+                    '${rec.title} • ${rec.durationSeconds}s',
+                    style: const TextStyle(
+                        fontSize: 13.5, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: Text(
+                    'Alt Máx: ${rec.maxAltitudeMeters.toStringAsFixed(1)}m | Dist: ${rec.maxDistanceMeters.toStringAsFixed(1)}m | ${rec.sampleCount} pts\n${rec.endReasonLabel}',
+                    style: const TextStyle(
+                        fontSize: 11, color: DjiTheme.textSecondary),
+                  ),
+                  isThreeLine: true,
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => FlightReplayScreen(summary: rec),
+                    ),
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'Reproduzir Voo',
+                        icon: const Icon(Icons.play_arrow,
+                            color: DjiTheme.djiGreen),
+                        onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => FlightReplayScreen(summary: rec),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Excluir gravação',
+                        icon: const Icon(Icons.delete_outline,
+                            color: DjiTheme.djiRed),
+                        onPressed: () =>
+                            _confirmDeleteRecord(context, ctrl, rec),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+          const SizedBox(height: 18),
+
+          // 4. Regiões Satélite Offline Salvas
+          ListenableBuilder(
+            listenable: OfflineMapCacheManager.instance,
+            builder: (context, _) {
+              final mgr = OfflineMapCacheManager.instance;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Mapas Satélite Offline Salvos (${mgr.regions.length})',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.bold, fontSize: 14),
+                  ),
+                  const SizedBox(height: 8),
+                  if (mgr.regions.isEmpty)
+                    const Text(
+                      'Nenhuma área baixada. Abra "Fly Spots" na tela inicial para baixar regiões de satélite offline.',
+                      style: TextStyle(
+                          color: DjiTheme.textSecondary, fontSize: 12),
+                    )
+                  else
+                    ...mgr.regions.map(
+                      (r) => Card(
+                        color: DjiTheme.surfaceDark,
+                        child: ListTile(
+                          leading: const Icon(Icons.satellite_alt,
+                              color: DjiTheme.djiGreen),
+                          title: Text(r.name,
+                              style: const TextStyle(fontSize: 13)),
+                          subtitle: Text(
+                            'Z${r.minZoom}–Z${r.maxZoom} • ${r.tileCount} tiles (${r.sizeMb.toStringAsFixed(1)} MB)',
+                            style: const TextStyle(
+                                fontSize: 11, color: DjiTheme.textSecondary),
+                          ),
+                          trailing: IconButton(
+                            tooltip: 'Excluir mapa offline',
+                            icon: const Icon(Icons.delete_outline,
+                                color: DjiTheme.djiRed),
+                            onPressed: () => mgr.deleteRegion(r.id),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+
+          if (logs.isNotEmpty) ...[
+            const SizedBox(height: 18),
+            const Text(
+              'Histórico Resumido (Flight Logs)',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+            ),
+            const SizedBox(height: 8),
             ...logs.map(
               (log) => Card(
                 color: DjiTheme.surfaceDark,
                 child: ListTile(
-                  leading: const Icon(Icons.flight, color: DjiTheme.primaryBlue),
+                  leading:
+                      const Icon(Icons.flight, color: DjiTheme.primaryBlue),
                   title: Text(
                     '${log.modeName} • ${log.durationSeconds}s',
                     style: const TextStyle(fontSize: 13),
@@ -126,6 +324,7 @@ class ProfileScreen extends StatelessWidget {
                 ),
               ),
             ),
+          ],
         ],
       ),
     );

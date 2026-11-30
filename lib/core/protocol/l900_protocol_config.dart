@@ -24,6 +24,9 @@ class L900ProtocolConfig {
   /// Porta UDP REAL do `com.task.UDPClientGPS` (DEBUG_PORT = 3456)
   static int controlUdpPort = 3456;
 
+  /// Porta TCP auxiliar do protocolo HY (`protocol.t0`)
+  static const int hyTcpControlPort = 6080;
+
   /// Porta TCP REAL do protocolo JieLi CTP para abrir a câmera (`OPEN_RT_STREAM`)
   static int ctpTcpPort = 3333;
 
@@ -278,6 +281,194 @@ class L900ProtocolConfig {
     return _fhChecksum(buf, offset, length);
   }
 
+  /// Pacote `protocol.d` (`0x68` TX / `0x58` RX — `ProtocolOfGpsHY`, padrão do `RX DRONE` / `192.168.80.1`)
+  /// 17 bytes: `[0x68, 0x01, 0x0D, roll, pitch, throttle, yaw, cfg, flag0, flag1, flag2, flag3, 0, 0, 0, 0, xor]`
+  static List<int> buildHyControlPacket({
+    int roll = 128,
+    int pitch = 128,
+    int throttle = 128,
+    int yaw = 128,
+    bool headless = false,
+    bool takeoff = false,
+    bool land = false,
+    bool rth = false,
+    bool emergencyStop = false,
+    bool calibGyro = false,
+    bool calibCompass = false,
+    int speedTier = 0,
+    int flag0 = 0,
+    int flag1 = 0,
+    int flag3 = 0,
+  }) {
+    final flag0Bits = [
+      emergencyStop ? 1 : 0, // S[0]: stop
+      headless ? 1 : 0, // S[1]: headless
+      headless ? 1 : 0, // S[2]: headless
+      speedTier > 0 ? 1 : 0, // S[3]: speed > 0
+      1, // S[4..7] = 0x08 (upper bits of trim=32)
+      0,
+      0,
+      0,
+    ];
+    final flag1Bits = [
+      emergencyStop ? 1 : 0, // S[0]: D0 stop
+      0, // S[1]: F0 stop
+      rth ? 1 : 0, // S[2]: H() RTH
+      takeoff ? 1 : 0, // S[3]: i0() Takeoff
+      land ? 1 : 0, // S[4]: j0() Land
+      0, // S[5]: e0()
+      calibGyro ? 1 : 0, // S[6]: c() Gyro/Acc Calib
+      calibCompass ? 1 : 0, // S[7]: d() Compass Calib
+    ];
+    final pkt = <int>[
+      0x68,
+      0x01,
+      0x0D,
+      roll & 0xFF,
+      pitch & 0xFF,
+      throttle & 0xFF,
+      yaw & 0xFF,
+      0x20, // trim1=32, trim2=32 -> ((32<<6)&0xC0)|(32&0x3F)
+      (packMsbBits(flag0Bits) | flag0) & 0xFF,
+      (packMsbBits(flag1Bits) | flag1) & 0xFF,
+      0x00,
+      flag3 & 0xFF,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+    ];
+    int xor = 0;
+    for (int i = 1; i < 16; i++) {
+      xor = (xor ^ (pkt[i] & 0xFF)) & 0xFF;
+    }
+    pkt[16] = xor;
+    return pkt;
+  }
+
+  /// Pacote auxiliar `0x68 0x0B 0x08` (`protocol.d` `Q0`, alternado no loop 50ms e comandos GPS `Z(byte)`).
+  static List<int> buildHyModePacket({
+    int gpsCmdBits = 0, // bit 0 (`S[7]=1`) + bits 3..5 para `k(mode)`
+    int? modeR,
+  }) {
+    final pkt = <int>[
+      0x68,
+      0x0B,
+      0x08,
+      (modeR ?? gpsCmdBits) & 0xFF,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+    ];
+    int xor = 0;
+    for (int i = 1; i < 11; i++) {
+      xor = (xor ^ (pkt[i] & 0xFF)) & 0xFF;
+    }
+    pkt[11] = xor;
+    return pkt;
+  }
+
+  /// Pacote `protocol.f` (`0xFF 0xFD` TX / `0xFF 0xFE` RX — `ProtocolOfGpsWS`)
+  static List<int> buildWsHeartbeatPacket({
+    int roll = 128,
+    int pitch = 128,
+    int throttle = 128,
+    int yaw = 128,
+  }) {
+    return <int>[0xFF, 0xFD, 0x00, 0x00];
+  }
+
+  static List<int> buildWsControlPacket({
+    required int roll,
+    required int pitch,
+    required int throttle,
+    required int yaw,
+    bool headless = false,
+  }) {
+    final flags = headless ? 0x20 : 0x00;
+    final pkt = <int>[
+      0xFF,
+      0xFD,
+      0x08,
+      0x00,
+      roll & 0xFF,
+      pitch & 0xFF,
+      throttle & 0xFF,
+      yaw & 0xFF,
+      flags,
+      0x00,
+      0x00,
+    ];
+    int xor = 0;
+    for (int i = 2; i < 10; i++) {
+      xor = (xor ^ (pkt[i] & 0xFF)) & 0xFF;
+    }
+    pkt[10] = xor;
+    return pkt;
+  }
+
+  /// Utilitário exato de `com.rxmap.rxdrone.util.g.S(byte)` — ordem MSB-first (`S[0]=bit7 ... S[7]=bit0`).
+  static List<int> msbBits(int b) => <int>[
+        (b >> 7) & 1,
+        (b >> 6) & 1,
+        (b >> 5) & 1,
+        (b >> 4) & 1,
+        (b >> 3) & 1,
+        (b >> 2) & 1,
+        (b >> 1) & 1,
+        b & 1,
+      ];
+
+  /// Utilitário exato de `com.rxmap.rxdrone.util.g.T(...)` — empacota 8 bits MSB-first (`s[0]=bit7 ... s[7]=bit0`).
+  static int packMsbBits(List<int> s) {
+    int out = 0;
+    for (int i = 0; i < 8 && i < s.length; i++) {
+      out = (out << 1) | (s[i] & 1);
+    }
+    return out & 0xFF;
+  }
+
+  static int u16be(int hi, int lo) => ((hi & 0xFF) << 8) | (lo & 0xFF);
+  static int i16be(int hi, int lo) => u16be(hi, lo).toSigned(16);
+  static int u16le(int lo, int hi) => (lo & 0xFF) | ((hi & 0xFF) << 8);
+  static int i16le(int lo, int hi) => u16le(lo, hi).toSigned(16);
+  static int i32le(int b0, int b1, int b2, int b3) =>
+      ((b0 & 0xFF) |
+              ((b1 & 0xFF) << 8) |
+              ((b2 & 0xFF) << 16) |
+              ((b3 & 0xFF) << 24))
+          .toSigned(32);
+
+  static String encodeHex(List<int> bytes, {int? maxBytes}) {
+    final limit =
+        (maxBytes != null && maxBytes < bytes.length) ? maxBytes : bytes.length;
+    final sb = StringBuffer();
+    for (int i = 0; i < limit; i++) {
+      sb.write((bytes[i] & 0xFF).toRadixString(16).padLeft(2, '0').toUpperCase());
+    }
+    if (limit < bytes.length) {
+      sb.write('...');
+    }
+    return sb.toString();
+  }
+
+  static Uint8List decodeHex(String hex) {
+    final cleaned = hex.replaceAll(RegExp(r'[^0-9a-fA-F]'), '');
+    if (cleaned.length < 2) return Uint8List(0);
+    final len = cleaned.length ~/ 2;
+    final out = Uint8List(len);
+    for (int i = 0; i < len; i++) {
+      out[i] = int.tryParse(cleaned.substring(i * 2, i * 2 + 2), radix: 16) ?? 0;
+    }
+    return out;
+  }
+
   /// Constrói payload JSON exato do protocolo JieLi CTP (`SettingCmd.toString()` / `CmdInfo.toString()`)
   /// sempre incluindo `"errno":0` (sem `op` no `CTP_KEEP_ALIVE`!).
   static String buildJieliCtpJson({
@@ -516,6 +707,14 @@ class ParsedDroneTelemetry {
   final List<DroneEventMessage> events;
   final bool rcPhotoTrigger;
   final bool? rcVideoRecordingState;
+  final double? rcBatteryPercent;
+  final int? gpsQuality;
+  final bool? imuFailed;
+  final bool? magFailed;
+  final bool? baroFailed;
+  final bool? gpsFailed;
+  final bool? magCalibrationNeeded;
+  final String? telemetryProtocolName;
   final String? sourceTag;
 
   const ParsedDroneTelemetry({
@@ -546,21 +745,42 @@ class ParsedDroneTelemetry {
     this.events = const [],
     this.rcPhotoTrigger = false,
     this.rcVideoRecordingState,
+    this.rcBatteryPercent,
+    this.gpsQuality,
+    this.imuFailed,
+    this.magFailed,
+    this.baroFailed,
+    this.gpsFailed,
+    this.magCalibrationNeeded,
+    this.telemetryProtocolName,
     this.sourceTag,
   });
 }
 
-/// Parser exato do protocolo RxDrone 1.0.34 (`ProtocolOfGPS` + `unpackRXData`):
-/// 1) `FH>` (`0x46 0x48 0x3E`): suporta múltiplos frames concatenados no mesmo datagrama,
-///    `0x64` (`rxID0..3`), `0x65` (telemetria 30B+), `0x66` (calibração/status RC), `0xA0` (foto/vídeo RC)
-/// 2) Frames binários `0x66 ... 0x99` (S2X / Fullhan)
-/// 3) Respostas `CTP:` (`BAT_STATUS`, `SD_STATUS`, `GPS_INFO`, etc.)
+/// Parser multi-protocolo real extraído de `com.rcfpv.rxdrone` & `com.rxmap.rxdrone`:
+/// 1) `0x58` (`'X'` / `protocol.d` `ProtocolOfGpsHY`, padrão do `RX DRONE` em `192.168.80.1`)
+/// 2) `FH>` (`0x46 0x48 0x3E` / `protocol.e` `ProtocolOfGPS` — frames concatenados `0x64`, `0x65`, `0x66`, `0xA0`)
+/// 3) `0xFF 0xFE` (`protocol.f` `ProtocolOfGpsWS`)
+/// 4) `0xA5` / `0xA5 0x5A` (`protocol.b` `ProtocolOfGpsDa`)
+/// 5) `0x66 ... 0x99` (7B/15B/20B/62B) & `0xAA 0xAA 0xF2` (`protocol.g` & `protocol.i`)
+/// 6) Respostas `CTP:` (`DRONE_DATA`, `FLIGHT_CONTROL`, `BAT_STATUS`, `SD_STATUS`, `GPS_INFO`)
 class L900TelemetryParser {
   static ParsedDroneTelemetry parseUdp(Uint8List data) {
     if (data.length < 4) return const ParsedDroneTelemetry();
 
-    // 1. Procura cabeçalho "FH>" (0x46 0x48 0x3E) ou "FH" em qualquer offset inicial curto
-    //    e separa TODOS os frames concatenados (como `HDGPSManualCtrlActivity.unpackRXData`).
+    // 1. Protocolo HY `0x58` ('X') — padrão `MainActivity.G` (`protocol_version = "3"`)
+    if (data[0] == 0x58 && data.length >= 6) {
+      final hy = _parseConcatenatedHyStream(data);
+      if (hy.hasUpdate) return hy;
+    }
+
+    // 2. Protocolo WS `0xFF 0xFE` (`protocol.f`, `protocol_version = "4"`)
+    if (data[0] == 0xFF && data[1] == 0xFE && data.length >= 6) {
+      final ws = _parseWsPacket(data);
+      if (ws.hasUpdate) return ws;
+    }
+
+    // 3. Protocolo FH> (`0x46 0x48 ...`, `protocol.e` / `ProtocolOfGPS`, `protocol_version = "1"`)
     for (int base = 0; base <= math.min(8, data.length - 8); base++) {
       if (data[base] == 0x46 && data[base + 1] == 0x48) {
         return _parseConcatenatedFhStream(
@@ -569,32 +789,28 @@ class L900TelemetryParser {
       }
     }
 
-    // 2. Frame binário 0x66 .. 0x99 com checksum XOR (S2X / Fullhan / WiFi-UAV)
-    if (data.length >= 8 &&
-        data.length <= 24 &&
-        data[0] == 0x66 &&
-        data.last == 0x99) {
-      int xorSum = 0;
-      for (int i = 1; i < data.length - 2; i++) {
-        xorSum = (xorSum ^ data[i]) & 0xFF;
-      }
-      if (xorSum == data[data.length - 2]) {
-        double? batt;
-        double? volt;
-        if ((data[1] == 0x81 || data[1] == 0x02) && data[3] <= 100) {
-          batt = data[3].toDouble();
-          volt = _estimate2SVoltage(batt);
-        }
-        return ParsedDroneTelemetry(
-          hasUpdate: true,
-          batteryPercent: batt,
-          batteryVoltage: volt,
-          sourceTag: 'FH/S2X 0x66',
-        );
-      }
+    // 4. Protocolo DA `0xA5` (`0xA5 0x5A` ou header len `34/37/47/6/24/21`, `protocol.b`)
+    if (data[0] == 0xA5 && data.length >= 6) {
+      final da = _parseDaPacket(data);
+      if (da.hasUpdate) return da;
     }
 
-    // 3. Envelope CTP: recebido via UDP (ex: porta 2228 CooingDV Jieli)
+    // 5. Frame `0xAA 0xAA 0xF2` (`protocol.i` giro/atitude/calibração)
+    if (data.length >= 16 &&
+        data[0] == 0xAA &&
+        data[1] == 0xAA &&
+        data[2] == 0xF2) {
+      final aa = _parseAaPacket(data);
+      if (aa.hasUpdate) return aa;
+    }
+
+    // 6. Frame binário `0x66 ... 0x99` (`protocol.g`, `protocol.i`, S2X / Fullhan)
+    if (data[0] == 0x66) {
+      final s2x = _parse66Packet(data);
+      if (s2x.hasUpdate) return s2x;
+    }
+
+    // 7. Envelope CTP: recebido via UDP (ex: porta 2228 CooingDV Jieli)
     if (data.length >= 10 &&
         data[0] == 0x43 &&
         data[1] == 0x54 &&
@@ -613,9 +829,7 @@ class L900TelemetryParser {
     return const ParsedDroneTelemetry();
   }
 
-  static ParsedDroneTelemetry _parseConcatenatedFhStream(Uint8List stream) {
-    if (stream.length < 8) return const ParsedDroneTelemetry();
-
+  static ParsedDroneTelemetry _mergeParsedList(List<ParsedDroneTelemetry> list) {
     bool hasUpdate = false;
     double? altMeters;
     double? distMeters;
@@ -643,63 +857,54 @@ class L900TelemetryParser {
     final events = <DroneEventMessage>[];
     bool rcPhoto = false;
     bool? rcRecState;
+    double? rcBattPct;
+    int? gpsQ;
+    bool? imuFail;
+    bool? magFail;
+    bool? baroFail;
+    bool? gpsFail;
+    bool? magCal;
+    String? protoName;
     String? sourceTag;
 
-    int pos = 0;
-    while (pos + 8 <= stream.length) {
-      if (stream[pos] != 0x46 || stream[pos + 1] != 0x48) {
-        final nextFh = _findNextFh(stream, pos + 1);
-        if (nextFh < 0) break;
-        pos = nextFh;
-        continue;
-      }
-
-      final payloadLen = stream[pos + 4] | (stream[pos + 5] << 8);
-      final expectedLen = 7 + payloadLen;
-      final int frameLen;
-      if (payloadLen >= 1 &&
-          payloadLen <= 512 &&
-          pos + expectedLen <= stream.length) {
-        frameLen = expectedLen;
-      } else if (pos == 0) {
-        frameLen = stream.length;
-      } else {
-        break;
-      }
-
-      final frame = Uint8List.sublistView(stream, pos, pos + frameLen);
-      final parsed = _parseSingleFhPacket(frame);
-      if (parsed.hasUpdate) {
-        hasUpdate = true;
-        altMeters = parsed.altitudeMeters ?? altMeters;
-        distMeters = parsed.distanceToHomeMeters ?? distMeters;
-        hSpeed = parsed.horizontalSpeedMs ?? hSpeed;
-        vSpeed = parsed.verticalSpeedMs ?? vSpeed;
-        lat = parsed.latitude ?? lat;
-        lng = parsed.longitude ?? lng;
-        rollDeg = parsed.rollDeg ?? rollDeg;
-        pitchDeg = parsed.pitchDeg ?? pitchDeg;
-        yawDeg = parsed.yawDeg ?? yawDeg;
-        sats = parsed.satellites ?? sats;
-        battPct = parsed.batteryPercent ?? battPct;
-        volt = parsed.batteryVoltage ?? volt;
-        lowVtg = parsed.lowVoltageLevel ?? lowVtg;
-        gpsMode = parsed.gpsModeEnabled ?? gpsMode;
-        gpsLocOk = parsed.gpsLocationOk ?? gpsLocOk;
-        flagBit0 = parsed.planeFlagBit0 ?? flagBit0;
-        flagBit1 = parsed.planeFlagBit1 ?? flagBit1;
-        modeLabel = parsed.flightModeLabel ?? modeLabel;
-        armed = parsed.isMotorsArmed ?? armed;
-        rth = parsed.isRthActive ?? rth;
-        landing = parsed.isLanding ?? landing;
-        headless = parsed.headlessMode ?? headless;
-        rxIdBytes = parsed.rxIdBytes ?? rxIdBytes;
-        if (parsed.events.isNotEmpty) events.addAll(parsed.events);
-        if (parsed.rcPhotoTrigger) rcPhoto = true;
-        rcRecState = parsed.rcVideoRecordingState ?? rcRecState;
-        sourceTag = parsed.sourceTag ?? sourceTag;
-      }
-      pos += frameLen;
+    for (final parsed in list) {
+      if (!parsed.hasUpdate) continue;
+      hasUpdate = true;
+      altMeters = parsed.altitudeMeters ?? altMeters;
+      distMeters = parsed.distanceToHomeMeters ?? distMeters;
+      hSpeed = parsed.horizontalSpeedMs ?? hSpeed;
+      vSpeed = parsed.verticalSpeedMs ?? vSpeed;
+      lat = parsed.latitude ?? lat;
+      lng = parsed.longitude ?? lng;
+      rollDeg = parsed.rollDeg ?? rollDeg;
+      pitchDeg = parsed.pitchDeg ?? pitchDeg;
+      yawDeg = parsed.yawDeg ?? yawDeg;
+      sats = parsed.satellites ?? sats;
+      battPct = parsed.batteryPercent ?? battPct;
+      volt = parsed.batteryVoltage ?? volt;
+      lowVtg = parsed.lowVoltageLevel ?? lowVtg;
+      gpsMode = parsed.gpsModeEnabled ?? gpsMode;
+      gpsLocOk = parsed.gpsLocationOk ?? gpsLocOk;
+      flagBit0 = parsed.planeFlagBit0 ?? flagBit0;
+      flagBit1 = parsed.planeFlagBit1 ?? flagBit1;
+      modeLabel = parsed.flightModeLabel ?? modeLabel;
+      armed = parsed.isMotorsArmed ?? armed;
+      rth = parsed.isRthActive ?? rth;
+      landing = parsed.isLanding ?? landing;
+      headless = parsed.headlessMode ?? headless;
+      rxIdBytes = parsed.rxIdBytes ?? rxIdBytes;
+      if (parsed.events.isNotEmpty) events.addAll(parsed.events);
+      if (parsed.rcPhotoTrigger) rcPhoto = true;
+      rcRecState = parsed.rcVideoRecordingState ?? rcRecState;
+      rcBattPct = parsed.rcBatteryPercent ?? rcBattPct;
+      gpsQ = parsed.gpsQuality ?? gpsQ;
+      imuFail = parsed.imuFailed ?? imuFail;
+      magFail = parsed.magFailed ?? magFail;
+      baroFail = parsed.baroFailed ?? baroFail;
+      gpsFail = parsed.gpsFailed ?? gpsFail;
+      magCal = parsed.magCalibrationNeeded ?? magCal;
+      protoName = parsed.telemetryProtocolName ?? protoName;
+      sourceTag = parsed.sourceTag ?? sourceTag;
     }
 
     if (!hasUpdate) return const ParsedDroneTelemetry();
@@ -731,8 +936,50 @@ class L900TelemetryParser {
       events: events,
       rcPhotoTrigger: rcPhoto,
       rcVideoRecordingState: rcRecState,
+      rcBatteryPercent: rcBattPct,
+      gpsQuality: gpsQ,
+      imuFailed: imuFail,
+      magFailed: magFail,
+      baroFailed: baroFail,
+      gpsFailed: gpsFail,
+      magCalibrationNeeded: magCal,
+      telemetryProtocolName: protoName,
       sourceTag: sourceTag,
     );
+  }
+
+  static ParsedDroneTelemetry _parseConcatenatedFhStream(Uint8List stream) {
+    if (stream.length < 8) return const ParsedDroneTelemetry();
+    final frames = <ParsedDroneTelemetry>[];
+
+    int pos = 0;
+    while (pos + 8 <= stream.length) {
+      if (stream[pos] != 0x46 || stream[pos + 1] != 0x48) {
+        final nextFh = _findNextFh(stream, pos + 1);
+        if (nextFh < 0) break;
+        pos = nextFh;
+        continue;
+      }
+
+      final payloadLen = stream[pos + 4] | (stream[pos + 5] << 8);
+      final expectedLen = 7 + payloadLen;
+      final int frameLen;
+      if (payloadLen >= 1 &&
+          payloadLen <= 512 &&
+          pos + expectedLen <= stream.length) {
+        frameLen = expectedLen;
+      } else if (pos == 0) {
+        frameLen = stream.length;
+      } else {
+        break;
+      }
+
+      final frame = Uint8List.sublistView(stream, pos, pos + frameLen);
+      frames.add(_parseSingleFhPacket(frame));
+      pos += frameLen;
+    }
+
+    return _mergeParsedList(frames);
   }
 
   static int _findNextFh(Uint8List data, int start) {
@@ -842,9 +1089,17 @@ class L900TelemetryParser {
           ? 2
           : ((data[19] & 0x40) != 0 ? 1 : 0);
 
-      // [20] gpsFine (bit 0 = 0x01) + planeGpsFine (bit 6 = 0x40)
-      final gpsLocationOk = (data[20] & 0x01) != 0;
-      final planeGpsFine = (data[20] & 0x40) != 0;
+      // [20] gpsFine (bit 0 = 0x01), headless (0x02), saúde de sensores (0x04/0x08/0x20),
+      // e bit 6 (0x40): `planeGpsFine` no ProtocolOfGPS 1.0.34 ou `GpsFailed` no protocol.e se sats==0
+      final gpsFineBit0 = (data[20] & 0x01) != 0;
+      final headlessBit = (data[20] & 0x02) != 0;
+      final insFailedBit = (data[20] & 0x04) != 0;
+      final baroFailedBit = (data[20] & 0x08) != 0;
+      final hzMagCalBit = (data[20] & 0x10) != 0;
+      final magFailedBit = (data[20] & 0x20) != 0;
+      final bit6Set = (data[20] & 0x40) != 0;
+      final gpsLocationOk = gpsFineBit0 || (bit6Set && sats >= 4);
+      final gpsFailedBit = bit6Set && !gpsFineBit0 && sats == 0;
 
       // [21..24] Latitude (int32 LE / 1e7), [25..28] Longitude (int32 LE / 1e7)
       double? lat;
@@ -879,7 +1134,7 @@ class L900TelemetryParser {
           flagBit1 == 7) {
         gpsModeEnabled = true;
       } else if (flagBit1 == 0) {
-        gpsModeEnabled = gpsLocationOk || planeGpsFine || sats >= 7;
+        gpsModeEnabled = gpsLocationOk || sats >= 7;
       }
 
       final modeLabel = switch (flagBit1) {
@@ -923,13 +1178,20 @@ class L900TelemetryParser {
         batteryVoltage: volt,
         lowVoltageLevel: lowVtg,
         gpsModeEnabled: gpsModeEnabled,
-        gpsLocationOk: gpsLocationOk || planeGpsFine,
+        gpsLocationOk: gpsLocationOk,
         planeFlagBit0: flagBit0,
         planeFlagBit1: flagBit1,
         flightModeLabel: modeLabel,
         isMotorsArmed: armed,
         isRthActive: rth,
         isLanding: landing,
+        headlessMode: headlessBit ? true : null,
+        imuFailed: insFailedBit,
+        magFailed: magFailedBit,
+        baroFailed: baroFailedBit,
+        gpsFailed: gpsFailedBit,
+        magCalibrationNeeded: hzMagCalBit,
+        telemetryProtocolName: 'FH> 0x65',
         sourceTag:
             'RxDrone FH> 0x65 (${data.length}B bat=${data[29]}% sat=$sats mode=$modeLabel)',
       );
@@ -1102,7 +1364,621 @@ class L900TelemetryParser {
     }
   }
 
+  static ParsedDroneTelemetry _parseConcatenatedHyStream(Uint8List stream) {
+    final frames = <ParsedDroneTelemetry>[];
+    int pos = 0;
+    while (pos + 4 <= stream.length) {
+      if (stream[pos] != 0x58) {
+        pos++;
+        continue;
+      }
+      final payloadLen = stream[pos + 2] & 0xFF;
+      final expectedLen = payloadLen + 4;
+      final int frameLen;
+      if (payloadLen >= 1 &&
+          payloadLen <= 120 &&
+          pos + expectedLen <= stream.length) {
+        frameLen = expectedLen;
+      } else if (pos == 0) {
+        frameLen = stream.length;
+      } else {
+        break;
+      }
+      final slice = Uint8List.sublistView(stream, pos, pos + frameLen);
+      frames.add(_parseSingleHyPacket(slice));
+      pos += frameLen;
+    }
+    return _mergeParsedList(frames);
+  }
+
+  /// Decodifica protocolo `protocol.d` (`0x58` RX / `0x68` TX — `ProtocolOfGpsHY`, padrão do `RX DRONE`).
+  static ParsedDroneTelemetry _parseSingleHyPacket(Uint8List data) {
+    if (data.length < 4 || data[0] != 0x58) return const ParsedDroneTelemetry();
+    final type = data[1] & 0xFF;
+    final len = data[2] & 0xFF;
+
+    // 0x8B (139): Estado de atitude, bateria %, GPS, sensores, calibração, modo de voo e shutter RC
+    if (type == 0x8B) {
+      if (len == 14 && data.length >= 18) {
+        return _parseHy8bLen14(data);
+      }
+      if (data.length >= 14) {
+        return _parseHy8bLen11(data);
+      }
+    }
+
+    // 0x8C (140): Posição GPS, altitude ((u2 - 1000)/10), distância, vel H/V (`d.b1`)
+    if (type == 0x8C && data.length >= 16) {
+      final lngRaw = L900ProtocolConfig.i32le(data[3], data[4], data[5], data[6]);
+      final latRaw = L900ProtocolConfig.i32le(data[7], data[8], data[9], data[10]);
+      final S = L900ProtocolConfig.msbBits(data[12]);
+      final S2 = L900ProtocolConfig.msbBits(data[13]);
+      final S3 = L900ProtocolConfig.msbBits(data[14]);
+      final altHi = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, S[4], S[5], S[6], S[7]]);
+      final distLo = L900ProtocolConfig.packMsbBits([S2[4], S2[5], S2[6], S2[7], S[0], S[1], S[2], S[3]]);
+      final distHi = L900ProtocolConfig.packMsbBits([0, 0, 0, S3[7], S2[0], S2[1], S2[2], S2[3]]);
+      final alt = (L900ProtocolConfig.u16be(altHi, data[11]) - 1000) / 10.0;
+      final dist = L900ProtocolConfig.u16be(distHi, distLo) / 10.0;
+      final hSpd = L900ProtocolConfig.packMsbBits([0, S3[0], S3[1], S3[2], S3[3], S3[4], S3[5], S3[6]]) / 10.0;
+      final vSpd = (data.length > 15 ? data[15].toSigned(8) : 0) / 10.0;
+      final lat = latRaw / 1e7;
+      final lng = lngRaw / 1e7;
+      final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
+          lat.abs() <= 90.0 &&
+          lng.abs() <= 180.0;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        latitude: coordsValid ? lat : null,
+        longitude: coordsValid ? lng : null,
+        altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
+        distanceToHomeMeters: (dist >= 0.0 && dist <= 5000.0) ? dist : null,
+        horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
+        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        telemetryProtocolName: 'HY 0x58',
+        sourceTag: 'RxDrone HY 0x58:0x8C',
+      );
+    }
+
+    // 0x8E (142): Tensão da bateria + qualidade GPS + interferência magnética (`d.c1`)
+    if (type == 0x8E && data.length >= 7) {
+      final S = L900ProtocolConfig.msbBits(data[4]);
+      final S2 = L900ProtocolConfig.msbBits(data[5]);
+      final S3 = L900ProtocolConfig.msbBits(data[6]);
+      final t2 = L900ProtocolConfig.packMsbBits([S2[6], S2[7], S[0], S[1], S[2], S[3], S[4], S[5]]);
+      final t3 = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, S2[2], S2[3], S2[4], S2[5]]);
+      final t4 = L900ProtocolConfig.packMsbBits([S3[2], S3[3], S3[4], S3[5], S3[6], S3[7], S2[0], S2[1]]);
+      final t5 = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S3[0], S3[1]]);
+      final rawVolt = L900ProtocolConfig.u16be(t3, t2);
+      final gpsQ = L900ProtocolConfig.u16be(t5, t4);
+      final volt = rawVolt > 0 ? (rawVolt / 100.0).clamp(3.0, 14.0) : null;
+      final batt = volt != null ? _voltageToPercent(volt) : null;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        batteryVoltage: volt,
+        batteryPercent: batt,
+        gpsQuality: gpsQ,
+        telemetryProtocolName: 'HY 0x58',
+        sourceTag: 'RxDrone HY 0x58:0x8E',
+      );
+    }
+
+    // 0x8F (143) e 0x9C (156): Tensão, Bateria %, IndoorMode, Distância, RC Bat, IMUFailed, MagFailed (`d.d1`/`d.e1`)
+    if ((type == 0x8F || type == 0x9C) && data.length >= 11) {
+      final S = L900ProtocolConfig.msbBits(data[4]);
+      final S2 = L900ProtocolConfig.msbBits(data[5]);
+      final S3 = L900ProtocolConfig.msbBits(data[6]);
+      final S4 = L900ProtocolConfig.msbBits(data[7]);
+      final S5 = L900ProtocolConfig.msbBits(data[8]);
+      final S6 = L900ProtocolConfig.msbBits(data[9]);
+      final S7 = L900ProtocolConfig.msbBits(data[10]);
+
+      final t2 = L900ProtocolConfig.packMsbBits([S2[6], S2[7], S[0], S[1], S[2], S[3], S[4], S[5]]);
+      final t3 = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, S2[2], S2[3], S2[4], S2[5]]);
+      final t4 = L900ProtocolConfig.packMsbBits([S3[2], S3[3], S3[4], S3[5], S3[6], S3[7], S2[0], S2[1]]);
+      final t5 = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S3[0], S3[1]]);
+
+      final rawVolt = L900ProtocolConfig.u16be(t3, t2);
+      final gpsQ = L900ProtocolConfig.u16be(t5, t4);
+      final indoor = S4[7] == 1;
+      final t6 = L900ProtocolConfig.packMsbBits([0, S4[0], S4[1], S4[2], S4[3], S4[4], S4[5], S4[6]]);
+      final volt = rawVolt > 0 ? (rawVolt / 100.0).clamp(3.0, 14.0) : null;
+      final batt = (t6 > 0 && t6 <= 100)
+          ? t6.toDouble()
+          : (volt != null ? _voltageToPercent(volt) : null);
+
+      final longDist = S5[7] == 1;
+      final t7 = L900ProtocolConfig.packMsbBits([S6[7], S5[0], S5[1], S5[2], S5[3], S5[4], S5[5], S5[6]]);
+      final t8 = L900ProtocolConfig.packMsbBits([0, 0, 0, S6[2], S6[3], S6[4], S6[5], S6[6]]);
+      final distRaw = L900ProtocolConfig.u16be(t8, t7);
+      final dist = longDist ? distRaw.toDouble() : (distRaw / 10.0);
+
+      final rcBatRaw = L900ProtocolConfig.packMsbBits([0, S7[3], S7[4], S7[5], S7[6], S7[7], S6[0], S6[1]]);
+      final imuFail = S7[2] == 1;
+      final magFail = S7[0] == 1;
+      bool? magCal;
+      if (type == 0x9C && data.length >= 13) {
+        final S9 = L900ProtocolConfig.msbBits(data[12]);
+        magCal = S9[6] == 1;
+      }
+
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        batteryPercent: batt,
+        batteryVoltage: volt ?? (batt != null ? _estimate2SVoltage(batt) : null),
+        gpsModeEnabled: indoor ? false : null,
+        flightModeLabel: indoor ? 'Indoor' : null,
+        distanceToHomeMeters: dist <= 5000.0 ? dist : null,
+        rcBatteryPercent: rcBatRaw > 0 ? (rcBatRaw <= 100 ? rcBatRaw.toDouble() : 100.0) : null,
+        gpsQuality: gpsQ,
+        imuFailed: imuFail,
+        magFailed: magFail,
+        magCalibrationNeeded: magCal,
+        telemetryProtocolName: 'HY 0x58',
+        sourceTag: 'RxDrone HY 0x58:0x${type.toRadixString(16)}',
+      );
+    }
+
+    // 0x9D (157) e 0xAC (172): GPS lat/lon/alt/dist/vel (`d.f1` / `d.g1`)
+    if (type == 0x9D && data.length >= 17) {
+      final lng = L900ProtocolConfig.i32le(data[3], data[4], data[5], data[6]) / 1e7;
+      final lat = L900ProtocolConfig.i32le(data[7], data[8], data[9], data[10]) / 1e7;
+      final alt = L900ProtocolConfig.i16be(data[12], data[11]) / 10.0;
+      final dist = L900ProtocolConfig.u16be(data[14], data[13]).toDouble();
+      final hSpd = (data[15] & 0xFF) / 10.0;
+      final vSpd = data[16].toSigned(8) / 10.0;
+      final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
+          lat.abs() <= 90.0 &&
+          lng.abs() <= 180.0;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        latitude: coordsValid ? lat : null,
+        longitude: coordsValid ? lng : null,
+        altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
+        distanceToHomeMeters: (dist >= 0.0 && dist <= 5000.0) ? dist : null,
+        horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
+        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        telemetryProtocolName: 'HY 0x58',
+        sourceTag: 'RxDrone HY 0x58:0x9D',
+      );
+    }
+
+    if (type == 0xAC && data.length >= 19) {
+      final lng = L900ProtocolConfig.i32le(data[3], data[4], data[5], data[6]) / 1e7;
+      final lat = L900ProtocolConfig.i32le(data[7], data[8], data[9], data[10]) / 1e7;
+      final alt = (L900ProtocolConfig.u16be(data[12], data[11]) - 1000) / 10.0;
+      final dist = L900ProtocolConfig.u16be(data[14], data[13]).toDouble();
+      final hSpd = L900ProtocolConfig.u16be(data[16], data[15]) / 10.0;
+      final vSpd = L900ProtocolConfig.i16be(data[18], data[17]) / 10.0;
+      final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
+          lat.abs() <= 90.0 &&
+          lng.abs() <= 180.0;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        latitude: coordsValid ? lat : null,
+        longitude: coordsValid ? lng : null,
+        altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
+        distanceToHomeMeters: (dist >= 0.0 && dist <= 5000.0) ? dist : null,
+        horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
+        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        telemetryProtocolName: 'HY 0x58',
+        sourceTag: 'RxDrone HY 0x58:0xAC',
+      );
+    }
+
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      telemetryProtocolName: 'HY 0x58',
+      sourceTag: 'RxDrone HY 0x58:0x${type.toRadixString(16)} (${data.length}B)',
+    );
+  }
+
+  static ParsedDroneTelemetry _parseHy8bLen14(Uint8List data) {
+    final S = L900ProtocolConfig.msbBits(data[10]);
+    final S2 = L900ProtocolConfig.msbBits(data[11]);
+    final S3 = L900ProtocolConfig.msbBits(data[12]);
+    final S4 = L900ProtocolConfig.msbBits(data[13]);
+    final S5 = L900ProtocolConfig.msbBits(data[14]);
+    final S6 = L900ProtocolConfig.msbBits(data[15]);
+    final S7 = L900ProtocolConfig.msbBits(data[16]);
+    final S9 = L900ProtocolConfig.msbBits(data[9]);
+
+    final u2 = L900ProtocolConfig.u16be(data[4], data[3]);
+    final u3 = L900ProtocolConfig.u16be(data[6], data[5]);
+    final u4 = L900ProtocolConfig.u16be(data[8], data[7]);
+    final rollDeg = u2 <= 18000 ? u2 / 100.0 : (u2 - 65535) / 100.0;
+    final pitchDeg = u3 <= 18000 ? u3 / 100.0 : (u3 - 65535) / 100.0;
+    final yawDeg = u4 <= 18000 ? (u4 / 100.0) : (360.0 - (65535 - u4) / 100.0);
+
+    final batVal = L900ProtocolConfig.packMsbBits([0, S2[2], S2[3], S2[4], S2[5], S2[6], S2[7], S[0]]);
+    final lowBat = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S2[0], S2[1]]);
+    final armedBits = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S3[3], S3[4]]);
+    final flyMode = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, S4[7], S3[0], S3[1], S3[2]]);
+    final sats = L900ProtocolConfig.packMsbBits([0, 0, 0, S5[1], S5[2], S5[3], S5[4], S5[5]]);
+    final gpsFine = S5[0] == 1;
+    final gpsQ = L900ProtocolConfig.packMsbBits([0, S6[1], S6[2], S6[3], S6[4], S6[5], S6[6], S6[7]]);
+    final gpsMode = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S7[7], S6[0]]);
+
+    final bool? gpsModeEnabled = gpsMode == 1
+        ? true
+        : (gpsMode == 2 ? false : (gpsFine || sats >= 7 ? true : null));
+    final modeLabel = switch (flyMode) {
+      1 => 'RTH',
+      2 => 'Follow',
+      3 => 'Órbita',
+      4 => 'Waypoint',
+      _ => gpsMode == 2 ? 'Indoor' : (gpsMode == 1 ? 'GPS' : ''),
+    };
+
+    final events = <DroneEventMessage>[];
+    if (S4[3] == 1) {
+      events.add(DroneEventMessage(
+        code: 'rc_photo',
+        title: 'Foto disparada pelo controle remoto',
+        severity: DroneEventSeverity.info,
+      ));
+    }
+
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      rollDeg: rollDeg,
+      pitchDeg: pitchDeg,
+      yawDeg: ((yawDeg % 360.0) + 360.0) % 360.0,
+      batteryPercent: (batVal > 0 && batVal <= 100) ? batVal.toDouble() : null,
+      batteryVoltage: (batVal > 0 && batVal <= 100) ? _estimate2SVoltage(batVal.toDouble()) : null,
+      lowVoltageLevel: lowBat,
+      isMotorsArmed: armedBits != 0 || S4[0] == 1,
+      isRthActive: flyMode == 1,
+      isLanding: S5[7] == 1,
+      flightModeLabel: modeLabel,
+      satellites: sats,
+      gpsLocationOk: gpsFine,
+      gpsModeEnabled: gpsModeEnabled,
+      gpsQuality: gpsQ,
+      // DebugInfo: InsInitOk/BaroInitOk/MagInitOk/GpsInitOk (1=normal, 0=falha)
+      imuFailed: S9[7] == 0,
+      baroFailed: S9[6] == 0,
+      magFailed: S9[5] == 0,
+      gpsFailed: S9[4] == 0,
+      rcPhotoTrigger: S4[3] == 1,
+      rcVideoRecordingState: S4[2] == 1 ? true : null,
+      events: events,
+      telemetryProtocolName: 'HY 0x58',
+      sourceTag: 'RxDrone HY 0x58:0x8B(14)',
+    );
+  }
+
+  static ParsedDroneTelemetry _parseHy8bLen11(Uint8List data) {
+    final S = L900ProtocolConfig.msbBits(data[4]);
+    final S2 = L900ProtocolConfig.msbBits(data[5]);
+    final S3 = L900ProtocolConfig.msbBits(data[6]);
+    final S5 = L900ProtocolConfig.msbBits(data[8]);
+    final S6 = L900ProtocolConfig.msbBits(data[9]);
+    final S7 = L900ProtocolConfig.msbBits(data[10]);
+    final S8 = L900ProtocolConfig.msbBits(data[11]);
+    final S9 = L900ProtocolConfig.msbBits(data[12]);
+    final S10 = L900ProtocolConfig.msbBits(data[13]);
+
+    final roll = L900ProtocolConfig.u16be(S[7], data[3]) - 180.0;
+    final pitch = L900ProtocolConfig.u16be(S2[6], L900ProtocolConfig.packMsbBits([S2[7], S[0], S[1], S[2], S[3], S[4], S[5], S[6]])) - 180.0;
+    final yaw = L900ProtocolConfig.u16be(S3[5], L900ProtocolConfig.packMsbBits([S3[6], S3[7], S2[0], S2[1], S2[2], S2[3], S2[4], S2[5]])).toDouble();
+
+    final batVal = L900ProtocolConfig.packMsbBits([0, S6[7], S5[0], S5[1], S5[2], S5[3], S5[4], S5[5]]);
+    final lowBat = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S6[5], S6[6]]);
+    final armedBits = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S6[0], S6[1]]);
+    final flyMode = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, S7[4], S7[5], S7[6], S7[7]]);
+    final sats = L900ProtocolConfig.packMsbBits([0, 0, 0, S9[6], S9[7], S8[0], S8[1], S8[2]]);
+    final gpsFine = S9[5] == 1;
+    final gpsQ = L900ProtocolConfig.packMsbBits([0, S10[6], S10[7], S9[0], S9[1], S9[2], S9[3], S9[4]]);
+    final gpsMode = L900ProtocolConfig.packMsbBits([0, 0, 0, 0, 0, 0, S10[4], S10[5]]);
+
+    final bool? gpsModeEnabled = gpsMode == 1
+        ? true
+        : (gpsMode == 2 ? false : (gpsFine || sats >= 7 ? true : null));
+    final modeLabel = switch (flyMode) {
+      1 => 'RTH',
+      2 => 'Follow',
+      3 => 'Órbita',
+      4 => 'Waypoint',
+      _ => gpsMode == 2 ? 'Indoor' : (gpsMode == 1 ? 'GPS' : ''),
+    };
+
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      rollDeg: roll,
+      pitchDeg: pitch,
+      yawDeg: ((yaw % 360.0) + 360.0) % 360.0,
+      batteryPercent: (batVal > 0 && batVal <= 100) ? batVal.toDouble() : null,
+      batteryVoltage: (batVal > 0 && batVal <= 100) ? _estimate2SVoltage(batVal.toDouble()) : null,
+      lowVoltageLevel: lowBat,
+      isMotorsArmed: armedBits != 0 || S8[5] == 1,
+      isRthActive: flyMode == 1,
+      isLanding: S8[4] == 1,
+      flightModeLabel: modeLabel,
+      satellites: sats,
+      gpsLocationOk: gpsFine,
+      gpsModeEnabled: gpsModeEnabled,
+      gpsQuality: gpsQ,
+      imuFailed: S3[4] == 0,
+      baroFailed: S3[3] == 0,
+      magFailed: S3[2] == 0,
+      gpsFailed: S3[1] == 0,
+      telemetryProtocolName: 'HY 0x58',
+      sourceTag: 'RxDrone HY 0x58:0x8B(11)',
+    );
+  }
+
+  /// Protocolo `protocol.f` (`0xFF 0xFE` RX — `ProtocolOfGpsWS`).
+  static ParsedDroneTelemetry _parseWsPacket(Uint8List data) {
+    if (data.length < 5 || data[0] != 0xFF || data[1] != 0xFE) {
+      return const ParsedDroneTelemetry();
+    }
+    final cmd = data[3] & 0xFF;
+    if (cmd == 0 && data.length > 34) {
+      final batV = L900ProtocolConfig.u16be(data[4], data[5]) / 100.0;
+      final rcBat = L900ProtocolConfig.u16be(data[6], data[7]);
+      final lng = L900ProtocolConfig.i32le(data[11], data[10], data[9], data[8]) / 1e7;
+      final lat = L900ProtocolConfig.i32le(data[15], data[14], data[13], data[12]) / 1e7;
+      final sats = data[16] & 0xFF;
+      final yaw = L900ProtocolConfig.u16be(data[17], data[18]).toDouble();
+      final dist = L900ProtocolConfig.u16be(data[19], data[20]) / 10.0;
+      final alt = L900ProtocolConfig.i16be(data[21], data[22]) / 10.0;
+      final hSpd = L900ProtocolConfig.u16be(data[23], data[24]) / 10.0;
+      final vSpd = L900ProtocolConfig.i16be(data[25], data[26]) / 10.0;
+      final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
+          lat.abs() <= 90.0 &&
+          lng.abs() <= 180.0;
+      final volt = batV > 1.0 ? batV.clamp(3.0, 14.0) : null;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        batteryVoltage: volt,
+        batteryPercent: volt != null ? _voltageToPercent(volt) : null,
+        rcBatteryPercent: rcBat > 0 ? (rcBat <= 100 ? rcBat.toDouble() : 100.0) : null,
+        latitude: coordsValid ? lat : null,
+        longitude: coordsValid ? lng : null,
+        satellites: sats,
+        yawDeg: ((yaw % 360.0) + 360.0) % 360.0,
+        distanceToHomeMeters: dist <= 5000.0 ? dist : null,
+        altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
+        horizontalSpeedMs: hSpd <= 40.0 ? hSpd : null,
+        verticalSpeedMs: vSpd.abs() <= 25.0 ? vSpd : null,
+        telemetryProtocolName: 'WS 0xFFFE',
+        sourceTag: 'RxDrone WS 0xFFFE:0',
+      );
+    }
+    if (cmd == 1 && data.length > 4) {
+      final code = data[4];
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        rcPhotoTrigger: code == 1,
+        rcVideoRecordingState: code == 2 ? true : (code == 3 ? false : null),
+        telemetryProtocolName: 'WS 0xFFFE',
+        sourceTag: 'RxDrone WS 0xFFFE:1($code)',
+      );
+    }
+    if (cmd == 2 && data.length > 8) {
+      final S = L900ProtocolConfig.msbBits(data[4]);
+      final S2 = L900ProtocolConfig.msbBits(data[5]);
+      final armed = S[7] == 1;
+      final gpsFine = S[5] == 1;
+      final gpsMode = S2[3] == 1;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        isMotorsArmed: armed,
+        gpsLocationOk: gpsFine,
+        gpsModeEnabled: gpsMode,
+        flightModeLabel: gpsMode ? 'GPS' : 'Indoor',
+        telemetryProtocolName: 'WS 0xFFFE',
+        sourceTag: 'RxDrone WS 0xFFFE:2',
+      );
+    }
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      telemetryProtocolName: 'WS 0xFFFE',
+      sourceTag: 'RxDrone WS 0xFFFE:$cmd',
+    );
+  }
+
+  /// Protocolo `protocol.b` (`0xA5` / `0xA5 0x5A` — `ProtocolOfGpsDa`).
+  static ParsedDroneTelemetry _parseDaPacket(Uint8List data) {
+    if (data.length < 6 || data[0] != 0xA5) return const ParsedDroneTelemetry();
+    final len = data[1] & 0xFF;
+    final bd = ByteData.sublistView(data);
+    // Struct A (34B / 37B / 47B)
+    if (data.length >= 36 && (len == 34 || len == 37 || len == 47 || data[1] == 0x5A)) {
+      final off = data[1] == 0x5A ? 2 : 0;
+      if (data.length < off + 34) {
+        return const ParsedDroneTelemetry(
+          hasUpdate: true,
+          telemetryProtocolName: 'DA 0xA5',
+          sourceTag: 'RxDrone DA 0xA5 short',
+        );
+      }
+      final sats = data[off + 4] & 0x3F;
+      final bat = data[off + 5];
+      final roll = bd.getInt16(off + 12, Endian.little) / 100.0;
+      final pitch = bd.getInt16(off + 14, Endian.little) / 100.0;
+      final yaw = (bd.getUint16(off + 16, Endian.little) / 100.0) % 360.0;
+      final alt = bd.getInt16(off + 18, Endian.little) / 10.0;
+      final dist = bd.getUint16(off + 20, Endian.little) / 10.0;
+      final lat = bd.getInt32(off + 24, Endian.little) / 1e7;
+      final lng = bd.getInt32(off + 28, Endian.little) / 1e7;
+      final coordsValid = (lat.abs() > 0.0001 || lng.abs() > 0.0001) &&
+          lat.abs() <= 90.0 &&
+          lng.abs() <= 180.0;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        satellites: sats,
+        batteryPercent: (bat <= 100) ? bat.toDouble() : null,
+        batteryVoltage: (bat <= 100) ? _estimate2SVoltage(bat.toDouble()) : null,
+        rollDeg: roll.abs() <= 180 ? roll : null,
+        pitchDeg: pitch.abs() <= 180 ? pitch : null,
+        yawDeg: yaw,
+        altitudeMeters: (alt >= -50.0 && alt <= 800.0) ? alt : null,
+        distanceToHomeMeters: dist <= 5000.0 ? dist : null,
+        latitude: coordsValid ? lat : null,
+        longitude: coordsValid ? lng : null,
+        telemetryProtocolName: 'DA 0xA5',
+        sourceTag: 'RxDrone DA 0xA5 (${data.length}B)',
+      );
+    }
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      telemetryProtocolName: 'DA 0xA5',
+      sourceTag: 'RxDrone DA 0xA5 (${data.length}B)',
+    );
+  }
+
+  /// Frame `0xAA 0xAA 0xF2` (`protocol.i` giro/atitude/calibração).
+  static ParsedDroneTelemetry _parseAaPacket(Uint8List data) {
+    if (data.length < 16) return const ParsedDroneTelemetry();
+    final roll = L900ProtocolConfig.i16be(data[5], data[4]) / 100.0;
+    final pitch = L900ProtocolConfig.i16be(data[7], data[6]) / 100.0;
+    final yaw = (L900ProtocolConfig.u16be(data[9], data[8]) / 100.0) % 360.0;
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      rollDeg: roll.abs() <= 180 ? roll : null,
+      pitchDeg: pitch.abs() <= 180 ? pitch : null,
+      yawDeg: yaw,
+      telemetryProtocolName: 'RX 0xAA',
+      sourceTag: 'RxDrone 0xAA 0xF2',
+    );
+  }
+
+  /// Frames `0x66 ... 0x99` (`protocol.g`, `protocol.i`, S2X/Fullhan 7B/15B/20B/62B).
+  static ParsedDroneTelemetry _parse66Packet(Uint8List data) {
+    // 15B frame (`protocol.i` / `protocol.g`): [0x66, 0x0F, flags, batV*10, flags2, pitch(2), roll(2), yaw(2), alt(2), xor, 0x99]
+    if (data.length >= 15 && (data[1] == 0x0F || data[1] == 153 || data[14] == 0x99)) {
+      final S2 = L900ProtocolConfig.msbBits(data[2]);
+      final volt = (data[3] & 0xFF) / 10.0;
+      final S3 = L900ProtocolConfig.msbBits(data[4]);
+      final pitch = L900ProtocolConfig.u16be(data[6], data[5]).toSigned(16) / 100.0;
+      final roll = L900ProtocolConfig.u16be(data[8], data[7]).toSigned(16) / 100.0;
+      final yaw = (L900ProtocolConfig.u16be(data[10], data[9]) / 100.0) % 360.0;
+      final alt = L900ProtocolConfig.u16be(data[12], data[11]) / 100.0;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        batteryVoltage: volt > 1.0 ? volt : null,
+        batteryPercent: volt > 1.0 ? _voltageToPercent(volt) : null,
+        isMotorsArmed: S2[3] == 1 || S2[2] == 1,
+        headlessMode: S2[6] == 1,
+        lowVoltageLevel: S3[4] == 1 ? 1 : 0,
+        rcPhotoTrigger: S3[6] == 1,
+        rcVideoRecordingState: S3[5] == 1 ? true : null,
+        pitchDeg: pitch.abs() <= 180 ? pitch : null,
+        rollDeg: roll.abs() <= 180 ? roll : null,
+        yawDeg: yaw,
+        altitudeMeters: (alt >= 0 && alt <= 800) ? alt : null,
+        telemetryProtocolName: 'S2X 0x66',
+        sourceTag: 'RxDrone 0x66 15B',
+      );
+    }
+    // 7B frame: [0x66, 0x07, flags, batV*10, flags2, xor, 0x99]
+    if (data.length >= 7 && data[1] == 0x07 && data[6] == 0x99) {
+      final S5 = L900ProtocolConfig.msbBits(data[2]);
+      final volt = (data[3] & 0xFF) / 10.0;
+      final S6 = L900ProtocolConfig.msbBits(data[4]);
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        batteryVoltage: volt > 1.0 ? volt : null,
+        batteryPercent: volt > 1.0 ? _voltageToPercent(volt) : null,
+        isMotorsArmed: S5[3] == 1 || S5[2] == 1,
+        headlessMode: S5[6] == 1,
+        lowVoltageLevel: S6[4] == 1 ? 1 : 0,
+        rcPhotoTrigger: S6[6] == 1,
+        rcVideoRecordingState: S6[5] == 1 ? true : null,
+        telemetryProtocolName: 'S2X 0x66',
+        sourceTag: 'RxDrone 0x66 7B',
+      );
+    }
+    // 62B frame: [0x66, 0x3E, batPct, ..., S4@5, ..., 0x99]
+    if (data.length >= 8 && data[1] == 0x3E && data[7] == 0x99) {
+      final bat = data[2] & 0xFF;
+      final S4 = L900ProtocolConfig.msbBits(data[5]);
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        batteryPercent: bat <= 100 ? bat.toDouble() : null,
+        batteryVoltage: bat <= 100 ? _estimate2SVoltage(bat.toDouble()) : null,
+        rcPhotoTrigger: S4[7] == 1,
+        rcVideoRecordingState: S4[6] == 1,
+        telemetryProtocolName: 'S2X 0x66',
+        sourceTag: 'RxDrone 0x66 62B',
+      );
+    }
+    // Frame 8..24B XOR checksum (`0x66 0x81 ... 0x99` / S2X)
+    if (data.length >= 8 && data.length <= 24 && data.last == 0x99) {
+      int xorSum = 0;
+      for (int i = 1; i < data.length - 2; i++) {
+        xorSum = (xorSum ^ data[i]) & 0xFF;
+      }
+      if (xorSum == data[data.length - 2]) {
+        double? batt;
+        double? volt;
+        if ((data[1] == 0x81 || data[1] == 0x02) && data[3] <= 100) {
+          batt = data[3].toDouble();
+          volt = _estimate2SVoltage(batt);
+        }
+        return ParsedDroneTelemetry(
+          hasUpdate: true,
+          batteryPercent: batt,
+          batteryVoltage: volt,
+          telemetryProtocolName: 'S2X 0x66',
+          sourceTag: 'FH/S2X 0x66',
+        );
+      }
+    }
+    return const ParsedDroneTelemetry();
+  }
+
   static ParsedDroneTelemetry parseCtpMessage(JieLiCtpMessage msg) {
+    // Suporta `DRONE_DATA` / `FLIGHT_CONTROL` / `GPS_INFO` em hex (`DeviceClientCmd` JieLi CTP TCP:3333)
+    final hexData = msg.params['data'] ?? msg.params['hex'];
+    if (hexData is String && hexData.trim().length >= 8) {
+      final bytes = L900ProtocolConfig.decodeHex(hexData);
+      if (bytes.length >= 4) {
+        final inner = parseUdp(bytes);
+        if (inner.hasUpdate) {
+          return ParsedDroneTelemetry(
+            hasUpdate: true,
+            altitudeMeters: inner.altitudeMeters,
+            distanceToHomeMeters: inner.distanceToHomeMeters,
+            horizontalSpeedMs: inner.horizontalSpeedMs,
+            verticalSpeedMs: inner.verticalSpeedMs,
+            latitude: inner.latitude,
+            longitude: inner.longitude,
+            rollDeg: inner.rollDeg,
+            pitchDeg: inner.pitchDeg,
+            yawDeg: inner.yawDeg,
+            satellites: inner.satellites,
+            batteryPercent: inner.batteryPercent,
+            batteryVoltage: inner.batteryVoltage,
+            lowVoltageLevel: inner.lowVoltageLevel,
+            gpsModeEnabled: inner.gpsModeEnabled,
+            gpsLocationOk: inner.gpsLocationOk,
+            planeFlagBit0: inner.planeFlagBit0,
+            planeFlagBit1: inner.planeFlagBit1,
+            flightModeLabel: inner.flightModeLabel,
+            isMotorsArmed: inner.isMotorsArmed,
+            isRthActive: inner.isRthActive,
+            isLanding: inner.isLanding,
+            headlessMode: inner.headlessMode,
+            rxIdBytes: inner.rxIdBytes,
+            events: inner.events,
+            rcPhotoTrigger: inner.rcPhotoTrigger,
+            rcVideoRecordingState: inner.rcVideoRecordingState,
+            rcBatteryPercent: inner.rcBatteryPercent,
+            gpsQuality: inner.gpsQuality,
+            imuFailed: inner.imuFailed,
+            magFailed: inner.magFailed,
+            baroFailed: inner.baroFailed,
+            gpsFailed: inner.gpsFailed,
+            magCalibrationNeeded: inner.magCalibrationNeeded,
+            telemetryProtocolName: inner.telemetryProtocolName ?? 'CTP ${msg.topic}',
+            sourceTag: 'CTP ${msg.topic} -> ${inner.sourceTag}',
+          );
+        }
+      }
+    }
+
     double? batt;
     double? volt;
 
@@ -1116,7 +1992,6 @@ class L900TelemetryParser {
         batt = parsed;
         volt = _estimate2SVoltage(parsed);
       } else if (parsed != null && parsed > 100 && parsed <= 9000) {
-        // Alguns firmwares enviam mV (ex: 7850) ou escala 0..4
         volt = parsed > 100 ? (parsed / 1000.0).clamp(6.4, 8.4) : null;
         if (volt != null) {
           batt = (((volt - 6.80) / 1.60) * 100.0).clamp(0.0, 100.0);
@@ -1138,10 +2013,19 @@ class L900TelemetryParser {
         hasUpdate: true,
         batteryPercent: batt,
         batteryVoltage: volt,
+        telemetryProtocolName: 'JieLi CTP',
         sourceTag: 'JieLi CTP ${msg.topic}',
       );
     }
     return const ParsedDroneTelemetry();
+  }
+
+  static double _voltageToPercent(double voltage) {
+    // Suporta células 1S (3.7V) e 2S (7.4V)
+    if (voltage < 5.0) {
+      return (((voltage - 3.40) / 0.80) * 100.0).clamp(0.0, 100.0);
+    }
+    return (((voltage - 6.80) / 1.60) * 100.0).clamp(0.0, 100.0);
   }
 
   static double _estimate2SVoltage(double battPercent) {

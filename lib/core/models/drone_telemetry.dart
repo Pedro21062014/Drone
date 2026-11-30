@@ -77,6 +77,16 @@ class DroneTelemetry {
   final int wifiSignalPercent; // 0..100
   final int wifiRssiDbm; // ex: -52 dBm
 
+  // Saúde de Sensores & Protocolo Ativo
+  final double rcBatteryPercent; // -1 = desconhecido, 0..100
+  final int gpsQuality; // HDOP/qualidade GPS (0..100)
+  final bool imuFailed;
+  final bool magFailed;
+  final bool baroFailed;
+  final bool gpsFailed;
+  final bool magCalibrationNeeded;
+  final String telemetryProtocolName; // ex: 'HY 0x58', 'FH> 0x65', 'WS 0xFFFE', 'JieLi CTP'
+
   // Câmera & Sensores
   final double gimbalTiltDeg; // -90° a 0°
   final double downwardSensorMeters;
@@ -116,6 +126,14 @@ class DroneTelemetry {
     this.flightModeLabel = '',
     this.wifiSignalPercent = 0,
     this.wifiRssiDbm = -90,
+    this.rcBatteryPercent = -1.0,
+    this.gpsQuality = 0,
+    this.imuFailed = false,
+    this.magFailed = false,
+    this.baroFailed = false,
+    this.gpsFailed = false,
+    this.magCalibrationNeeded = false,
+    this.telemetryProtocolName = '',
     this.gimbalTiltDeg = 0.0,
     this.downwardSensorMeters = 0.0,
     this.isRecording = false,
@@ -153,6 +171,14 @@ class DroneTelemetry {
     String? flightModeLabel,
     int? wifiSignalPercent,
     int? wifiRssiDbm,
+    double? rcBatteryPercent,
+    int? gpsQuality,
+    bool? imuFailed,
+    bool? magFailed,
+    bool? baroFailed,
+    bool? gpsFailed,
+    bool? magCalibrationNeeded,
+    String? telemetryProtocolName,
     double? gimbalTiltDeg,
     double? downwardSensorMeters,
     bool? isRecording,
@@ -191,6 +217,15 @@ class DroneTelemetry {
       flightModeLabel: flightModeLabel ?? this.flightModeLabel,
       wifiSignalPercent: wifiSignalPercent ?? this.wifiSignalPercent,
       wifiRssiDbm: wifiRssiDbm ?? this.wifiRssiDbm,
+      rcBatteryPercent: rcBatteryPercent ?? this.rcBatteryPercent,
+      gpsQuality: gpsQuality ?? this.gpsQuality,
+      imuFailed: imuFailed ?? this.imuFailed,
+      magFailed: magFailed ?? this.magFailed,
+      baroFailed: baroFailed ?? this.baroFailed,
+      gpsFailed: gpsFailed ?? this.gpsFailed,
+      magCalibrationNeeded: magCalibrationNeeded ?? this.magCalibrationNeeded,
+      telemetryProtocolName:
+          telemetryProtocolName ?? this.telemetryProtocolName,
       gimbalTiltDeg: gimbalTiltDeg ?? this.gimbalTiltDeg,
       downwardSensorMeters: downwardSensorMeters ?? this.downwardSensorMeters,
       isRecording: isRecording ?? this.isRecording,
