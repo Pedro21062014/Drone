@@ -427,8 +427,12 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                 style: const TextStyle(color: Colors.white70, fontSize: 11),
               ),
               Text(
-                'TX: ${diag.packetsSent} pkts  |  RX: ${diag.packetsReceived} pkts  |  Família: ${diag.detectedFamily}',
+                'TX: ${diag.packetsSent} pkts  |  RX: ${diag.packetsReceived} pkts  |  Vídeo: ${diag.videoPacketsReceived} pkts (${diag.decodedFrames} frames)',
                 style: const TextStyle(color: Colors.white60, fontSize: 11),
+              ),
+              Text(
+                'Família: ${diag.detectedFamily}  |  Stream: ${diag.activeVideoTransport}',
+                style: const TextStyle(color: Colors.white54, fontSize: 10.5),
               ),
             ],
           ),
@@ -444,7 +448,30 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
               label: Text(prof.name, style: const TextStyle(fontSize: 11)),
               selected: sel,
               onSelected: (_) {
-                setState(() => L900ProtocolConfig.activeProfile = prof);
+                setState(() {
+                  L900ProtocolConfig.activeProfile = prof;
+                  switch (prof) {
+                    case L900ProtocolProfile.rxDroneFhGps:
+                    case L900ProtocolProfile.autoDetect:
+                      _portCtrl.text = '3456';
+                      break;
+                    case L900ProtocolProfile.fullhanVison:
+                      _portCtrl.text = '3456';
+                      break;
+                    case L900ProtocolProfile.flowUfo:
+                      _ipCtrl.text = '192.168.169.1';
+                      _portCtrl.text = '8800';
+                      break;
+                    case L900ProtocolProfile.lewei5G:
+                      _ipCtrl.text = '192.168.0.1';
+                      _portCtrl.text = '40000';
+                      break;
+                    case L900ProtocolProfile.cooingDv:
+                      _ipCtrl.text = '192.168.1.1';
+                      _portCtrl.text = '7099';
+                      break;
+                  }
+                });
               },
             );
           }).toList(),
@@ -477,21 +504,49 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF0084FF),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF0084FF),
+                ),
+                onPressed: () async {
+                  final typedIp = _ipCtrl.text.trim();
+                  final typedPort = int.tryParse(_portCtrl.text.trim()) ?? 3456;
+                  L900ProtocolConfig.manualEndpointOverride = typedIp.isNotEmpty;
+                  if (typedIp.isNotEmpty) {
+                    L900ProtocolConfig.droneIp = typedIp;
+                  }
+                  L900ProtocolConfig.controlUdpPort = typedPort;
+                  await widget.controller.setConnectionMode(
+                    DroneConnectionMode.wifiL900,
+                    forceReconnect: true,
+                  );
+                  await widget.controller.connect();
+                },
+                child: const Text('Conectar IP/Porta',
+                    style: TextStyle(color: Colors.white, fontSize: 12)),
               ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
               onPressed: () async {
-                L900ProtocolConfig.droneIp = _ipCtrl.text.trim();
-                L900ProtocolConfig.controlUdpPort =
-                    int.tryParse(_portCtrl.text.trim()) ?? 8800;
-                await widget.controller
-                    .setConnectionMode(DroneConnectionMode.wifiL900);
+                L900ProtocolConfig.manualEndpointOverride = false;
+                await widget.controller.setConnectionMode(
+                  DroneConnectionMode.wifiL900,
+                  forceReconnect: true,
+                );
                 await widget.controller.connect();
+                if (mounted) {
+                  _ipCtrl.text = L900ProtocolConfig.droneIp;
+                }
               },
-              child: const Text('Conectar',
-                  style: TextStyle(color: Colors.white, fontSize: 12)),
+              child: const Text('Auto Wi-Fi',
+                  style: TextStyle(color: Colors.white70, fontSize: 12)),
             ),
           ],
         ),

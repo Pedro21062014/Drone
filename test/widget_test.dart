@@ -1,6 +1,10 @@
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
 import 'package:skyfly_l900/core/models/drone_telemetry.dart';
+import 'package:skyfly_l900/core/models/flight_log.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
 import 'package:skyfly_l900/main.dart';
@@ -15,7 +19,6 @@ void main() {
       criticalBatteryPercent: 20.0,
     );
 
-    // Drone longe (300m) com bateria alta (80%) -> normal
     final normal = manager.evaluate(
       telemetry: const DroneTelemetry(
         isMotorsArmed: true,
@@ -29,7 +32,6 @@ void main() {
     expect(normal.alertLevel, SmartBatteryAlertLevel.normal);
     expect(normal.requiredRthBatteryPercent, greaterThan(15.0));
 
-    // Drone longe (300m) com bateria baixa (19%) -> Auto-RTH crítico
     final critical = manager.evaluate(
       telemetry: const DroneTelemetry(
         isMotorsArmed: true,
@@ -44,12 +46,13 @@ void main() {
   });
 
   testWidgets('SkyFlyApp renderiza HomeScreen com botão GO FLY', (tester) async {
+    SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(const SkyFlyApp());
     expect(find.text('GO FLY'), findsOneWidget);
     expect(find.text('LYZRC L900 PRO'), findsOneWidget);
   });
 
-  test('L900ProtocolConfig gera pacotes binários FH< exatos do RxDrone 1.0.34', () {
+  test('L900ProtocolConfig gera pacotes binários FH<, S2X, CooingDV, BL60x e Lewei', () {
     final rocker = L900ProtocolConfig.buildFhRockerPacket(
       roll: 0x80,
       pitch: 0x80,
@@ -58,7 +61,6 @@ void main() {
     );
     expect(rocker.length, 11);
     expect(rocker.sublist(0, 4), [0x46, 0x48, 0x3C, 0x6A]);
-    // XOR(0x6A, 0x04, 0x00, 0x80, 0x80, 0x80, 0x80) = 0x6E
     expect(rocker[10], 0x6E);
 
     final takeoff = L900ProtocolConfig.buildFhCommandPacket(
@@ -67,7 +69,226 @@ void main() {
     );
     expect(takeoff.length, 8);
     expect(takeoff.sublist(0, 7), [0x46, 0x48, 0x3C, 0x68, 0x01, 0x00, 0x01]);
-    // XOR(0x68, 0x01, 0x00, 0x01) = 0x68
     expect(takeoff[7], 0x68);
+
+    final s2x = L900ProtocolConfig.buildS2xControlPacket(
+      roll: 0x80,
+      pitch: 0x80,
+      throttle: 0x90,
+      yaw: 0x80,
+    );
+    expect(s2x.length, 11);
+    expect(s2x.first, 0x66);
+    expect(s2x.last, 0x99);
+
+    final ack = L900ProtocolConfig.buildFlowBl60xAck(7, 0x0F);
+    expect(ack.length, 48);
+    expect(ack.sublist(0, 4), [0xEF, 0x02, 0x30, 0x00]);
+    expect(ack[4], 7);
+    expect(ack[8], 0x0F);
+
+    final lw = L900ProtocolConfig.buildLeweiCmd(2, 1);
+    expect(lw.length, 46);
+    expect(utf8.decode(lw.sublist(0, 9)), 'lewei_cmd');
+    expect(lw[10], 2);
+    expect(lw[14], 1);
+  });
+
+  test('JieLiCtpStreamParser reconstroi frames CTP fragmentados e concatenados', () {
+    final f1 = L900ProtocolConfig.buildJieliCtpFrame(
+      'VIDEO_PARAM',
+      '{"op":"NOTIFY","param":{"w":"640","h":"480","fps":"25","format":"0"}}',
+    );
+    final f2 = L900ProtocolConfig.buildJieliCtpFrame(
+      'BAT_STATUS',
+      '{"op":"NOTIFY","param":{"level":"84"}}',
+    );
+    final combined = [...f1, ...f2];
+    final parser = JieLiCtpStreamParser();
+
+    final partA = parser.feed(combined.sublist(0, 22));
+    expect(partA, isEmpty);
+    final partB = parser.feed(combined.sublist(22));
+    expect(partB.length, 2);
+    expect(partB[0].topic, 'VIDEO_PARAM');
+    expect(partB[0].params['w'], '640');
+    expect(partB[1].topic, 'BAT_STATUS');
+
+    final tel = L900TelemetryParser.parseCtpMessage(partB[1]);
+    expect(tel.hasUpdate, isTrue);
+    expect(tel.batteryPercent, 84.0);
+  });
+
+  test('L900TelemetryParser decodifica pacote FH> GPS completo e frame 0x66', () {
+    final pkt = Uint8List(34);
+    pkt[0] = 0x46;
+    pkt[1] = 0x48;
+    pkt[2] = 0x3E;
+    pkt[3] = 0x01;
+    final bd = ByteData.sublistView(pkt);
+    bd.setInt16(6, 155, Endian.little); // 15.5 m altitude
+    bd.setUint16(8, 420, Endian.little); // 42.0 m distance
+    pkt[10] = 0x01; // armed
+    pkt[12] = 14; // 14 sats
+    bd.setInt32(16, (-23.55052 * 1e7).round(), Endian.little);
+    bd.setInt32(20, (-46.63331 * 1e7).round(), Endian.little);
+    pkt[26] = 77; // 77% bateria
+
+    final tel = L900TelemetryParser.parseUdp(pkt);
+    expect(tel.hasUpdate, isTrue);
+    expect(tel.altitudeMeters, closeTo(15.5, 0.01));
+    expect(tel.distanceToHomeMeters, closeTo(42.0, 0.01));
+    expect(tel.satellites, 14);
+    expect(tel.batteryPercent, 77.0);
+    expect(tel.isMotorsArmed, isTrue);
+    expect(tel.latitude!, closeTo(-23.55052, 0.0001));
+    expect(tel.longitude!, closeTo(-46.63331, 0.0001));
+
+    final s2xAck = Uint8List.fromList([
+      0x66,
+      0x81,
+      0x00,
+      63,
+      0x00,
+      0x00,
+      0x81 ^ 0x00 ^ 63 ^ 0x00 ^ 0x00,
+      0x99,
+    ]);
+    final tel2 = L900TelemetryParser.parseUdp(s2xAck);
+    expect(tel2.hasUpdate, isTrue);
+    expect(tel2.batteryPercent, 63.0);
+  });
+
+  test('JieLi2224FragmentReassembler remonta JPEG fragmentado fora de ordem', () {
+    final jpeg = Uint8List.fromList([
+      0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03, 0x04,
+      0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0xFF, 0xD9,
+    ]);
+
+    Uint8List buildPiece({
+      required int kind,
+      required int frameId,
+      required int totalLen,
+      required int offset,
+      required Uint8List slice,
+    }) {
+      final hdr = Uint8List(20 + slice.length);
+      final bd = ByteData.sublistView(hdr);
+      hdr[0] = kind;
+      bd.setUint16(2, slice.length, Endian.little);
+      bd.setUint32(4, frameId, Endian.little);
+      bd.setUint32(8, totalLen, Endian.little);
+      bd.setUint32(12, offset, Endian.little);
+      hdr.setRange(20, 20 + slice.length, slice);
+      return hdr;
+    }
+
+    final reassembler = JieLi2224FragmentReassembler();
+    final p1 = buildPiece(
+      kind: 2,
+      frameId: 42,
+      totalLen: jpeg.length,
+      offset: 8,
+      slice: Uint8List.sublistView(jpeg, 8, 16),
+    );
+    final p0 = buildPiece(
+      kind: 0x82,
+      frameId: 42,
+      totalLen: jpeg.length,
+      offset: 0,
+      slice: Uint8List.sublistView(jpeg, 0, 8),
+    );
+
+    expect(reassembler.feedDatagram(p1), isEmpty);
+    final out = reassembler.feedDatagram(p0);
+    expect(out.length, 1);
+    expect(out.first.kind, VideoPayloadKind.jpeg);
+    expect(out.first.data, jpeg);
+  });
+
+  test('RtpVideoReassembler sintetiza cabeçalho JPEG para RFC 2435 PT=26 e remonta H.264 FU-A', () {
+    final rtpJpegPkt = Uint8List.fromList([
+      0x80, 0x9A, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44,
+      0x00, 0x00, 0x00, 0x00, 0x01, 0x4B, 80, 60, // 640x480 Q=75
+      0xAA, 0xBB, 0xCC, 0xDD,
+    ]);
+    final rtp = RtpVideoReassembler();
+    final jpegUnits = rtp.feedPacket(rtpJpegPkt, sourceTag: 'TestUDP');
+    expect(jpegUnits.length, 1);
+    final bytes = jpegUnits.first.data;
+    expect(bytes[0], 0xFF);
+    expect(bytes[1], 0xD8);
+    expect(bytes[bytes.length - 2], 0xFF);
+    expect(bytes[bytes.length - 1], 0xD9);
+
+    // FU-A H.264 IDR fragmentado em 2 pacotes RTP PT=96
+    final fuStart = Uint8List.fromList([
+      0x80, 0x60, 0x00, 0x02, 0x00, 0x00, 0x02, 0x00, 0x11, 0x22, 0x33, 0x44,
+      0x7C, 0x85, 0x11, 0x22,
+    ]);
+    final fuEnd = Uint8List.fromList([
+      0x80, 0xE0, 0x00, 0x03, 0x00, 0x00, 0x02, 0x00, 0x11, 0x22, 0x33, 0x44,
+      0x7C, 0x45, 0x33, 0x44,
+    ]);
+    expect(rtp.feedPacket(fuStart, sourceTag: 'TestH264'), isEmpty);
+    final h264Units = rtp.feedPacket(fuEnd, sourceTag: 'TestH264');
+    expect(h264Units.length, 1);
+    expect(h264Units.first.kind, VideoPayloadKind.h264AnnexB);
+    expect(h264Units.first.data, [0x00, 0x00, 0x00, 0x01, 0x65, 0x11, 0x22, 0x33, 0x44]);
+  });
+
+  test('Bl60xFlowVideoReassembler e LeweiTcpParser extraem frames válidos', () {
+    final bl = Bl60xFlowVideoReassembler();
+    final pkt0 = Uint8List(56 + 6);
+    pkt0[0] = 0x93;
+    pkt0[1] = 0x01;
+    pkt0[2] = pkt0.length;
+    pkt0[4] = 9; // frameId
+    pkt0[8] = 6; // bodyLen
+    pkt0[12] = 0; // fragIdx
+    pkt0[13] = 1; // totalFrags
+    pkt0[14] = 60;
+    pkt0[16] = 0x80;
+    pkt0[17] = 0x02; // width 640
+    pkt0[18] = 0xE0;
+    pkt0[19] = 0x01; // height 480
+    pkt0.setRange(56, 62, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+
+    final res = bl.feedPacket(pkt0);
+    expect(res.recognized, isTrue);
+    expect(res.completedJpeg, isNotNull);
+    expect(res.completedJpeg!.sublist(0, 2), [0xFF, 0xD8]);
+    expect(
+      res.completedJpeg!.sublist(res.completedJpeg!.length - 2),
+      [0xFF, 0xD9],
+    );
+
+    // Lewei TCP frame com cmd=257 e 32B subheader + 6B Annex-B payload
+    final lw = LeweiTcpParser();
+    final hdr = List<int>.from(L900ProtocolConfig.buildLeweiCmd(257, 0));
+    hdr[22] = 38; // bodyLen = 32 + 6
+    final body = Uint8List(38);
+    body[4] = 6; // frameLen
+    body.setRange(32, 38, [0x00, 0x00, 0x00, 0x01, 0x65, 0x99]);
+    final units = lw.feed([...hdr, ...body]);
+    expect(units.length, 1);
+    expect(units.first.kind, VideoPayloadKind.h264AnnexB);
+    expect(units.first.data, [0x00, 0x00, 0x00, 0x01, 0x65, 0x99]);
+  });
+
+  test('CapturedMediaItem serializa e restaura filePath e frameCount', () {
+    final item = CapturedMediaItem(
+      id: '100',
+      title: 'L900_IMG_1.JPG',
+      type: MediaType.photo,
+      createdAt: DateTime(2026, 11, 30, 12, 0),
+      resolution: '4K',
+      filePath: '/tmp/photo_100.jpg',
+      frameCount: 1,
+    );
+    final restored = CapturedMediaItem.fromJson(item.toJson());
+    expect(restored.filePath, '/tmp/photo_100.jpg');
+    expect(restored.frameCount, 1);
+    expect(restored.type, MediaType.photo);
   });
 }

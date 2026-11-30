@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/flight_log.dart';
 
@@ -40,7 +43,6 @@ class StorageManager {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getStringList(_mediaKey) ?? [];
     if (raw.isEmpty) {
-      // Seed inicial de demonstração para o Álbum
       final demo = [
         CapturedMediaItem(
           id: 'demo_1',
@@ -73,5 +75,60 @@ class StorageManager {
       _mediaKey,
       items.map((e) => jsonEncode(e.toJson())).toList(),
     );
+  }
+
+  Future<Directory?> _ensureMediaRootDir() async {
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final root = Directory('${docs.path}/skyfly_media');
+      if (!await root.exists()) {
+        await root.create(recursive: true);
+      }
+      return root;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> savePhotoBytes(String id, Uint8List jpegBytes) async {
+    try {
+      final root = await _ensureMediaRootDir();
+      if (root == null) return null;
+      final file = File('${root.path}/photo_$id.jpg');
+      await file.writeAsBytes(jpegBytes, flush: true);
+      return file.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> createRecordingDirectory(String id) async {
+    try {
+      final root = await _ensureMediaRootDir();
+      if (root == null) return null;
+      final dir = Directory('${root.path}/clip_$id');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      return dir.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> deleteMediaFiles(CapturedMediaItem item) async {
+    final path = item.filePath;
+    if (path == null || path.isEmpty) return;
+    try {
+      final f = File(path);
+      if (await f.exists()) {
+        await f.delete();
+        return;
+      }
+      final d = Directory(path);
+      if (await d.exists()) {
+        await d.delete(recursive: true);
+      }
+    } catch (_) {}
   }
 }

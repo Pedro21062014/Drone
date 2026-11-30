@@ -1,0 +1,508 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'l900_protocol_config.dart';
+
+typedef VideoUnitCallback = void Function(DecodedVideoUnit unit);
+
+/// Cliente RTSP leve em Dart puro (suporta RTP/AVP/TCP interleaved `$` e
+/// fallback RTP/UDP + heartbeat `01 01` na UDP 7099 para drones KY UFO / CooingDV).
+class RtspStreamClient {
+  final String host;
+  final int port;
+  final String path;
+  final bool send7099Heartbeat;
+  final VideoUnitCallback onUnit;
+  final void Function(String tag)? onConnected;
+
+  Socket? _tcp;
+  RawDatagramSocket? _udpRtp;
+  RawDatagramSocket? _udpHeartbeat;
+  Timer? _keepaliveTimer;
+  Timer? _hbTimer;
+  final List<int> _rxBuf = [];
+  final RtpVideoReassembler _reassembler = RtpVideoReassembler();
+
+  String _sessionId = '';
+  String _controlUrl = '';
+  String _stage = 'idle'; // options, describe, setup, play, streaming
+  int _cseq = 1;
+  bool _isMjpeg = true;
+  bool _isHevc = false;
+  bool _udpFallbackTried = false;
+  bool _closed = false;
+  int _rtpPort = 40010;
+
+  RtspStreamClient({
+    required this.host,
+    required this.port,
+    required this.path,
+    this.send7099Heartbeat = false,
+    required this.onUnit,
+    this.onConnected,
+  });
+
+  String get _rtspUrl => 'rtsp://$host:$port${path.startsWith('/') ? path : '/$path'}';
+
+  Future<bool> start({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_closed) return false;
+    try {
+      if (send7099Heartbeat) {
+        await _start7099Heartbeat();
+      }
+      _tcp = await Socket.connect(host, port, timeout: timeout);
+      if (_closed) {
+        await close();
+        return false;
+      }
+
+      _tcp!.listen(
+        _onTcpData,
+        onError: (_) => close(),
+        onDone: () => close(),
+      );
+
+      _stage = 'options';
+      _sendRequest('OPTIONS', _rtspUrl);
+      return true;
+    } catch (_) {
+      await close();
+      return false;
+    }
+  }
+
+  Future<void> _start7099Heartbeat() async {
+    try {
+      _udpHeartbeat = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      final target = InternetAddress(host);
+      _udpHeartbeat?.send(const [0x01, 0x01], target, 7099);
+      _hbTimer?.cancel();
+      _hbTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!_closed) {
+          _udpHeartbeat?.send(const [0x01, 0x01], target, 7099);
+        }
+      });
+    } catch (_) {}
+  }
+
+  void _sendRequest(String method, String url, [String extraHeaders = '']) {
+    if (_tcp == null || _closed) return;
+    final sb = StringBuffer()
+      ..write('$method $url RTSP/1.0\r\n')
+      ..write('CSeq: ${_cseq++}\r\n')
+      ..write('User-Agent: SkyFlyL900/1.1\r\n');
+    if (_sessionId.isNotEmpty) {
+      sb.write('Session: $_sessionId\r\n');
+    }
+    if (extraHeaders.isNotEmpty) {
+      sb.write(extraHeaders);
+    }
+    sb.write('\r\n');
+    try {
+      _tcp!.add(utf8.encode(sb.toString()));
+    } catch (_) {}
+  }
+
+  void _onTcpData(Uint8List data) {
+    if (_closed) return;
+    if (_rxBuf.length + data.length > 512 * 1024) {
+      _rxBuf.clear();
+    }
+    _rxBuf.addAll(data);
+
+    int consumed = 0;
+    while (consumed < _rxBuf.length) {
+      final b0 = _rxBuf[consumed];
+
+      // Interleaved RTP packet: '$' + channel(1B) + len(2B big-endian)
+      if (b0 == 0x24) {
+        if (consumed + 4 > _rxBuf.length) break;
+        final channel = _rxBuf[consumed + 1];
+        final pktLen = (_rxBuf[consumed + 2] << 8) | _rxBuf[consumed + 3];
+        if (consumed + 4 + pktLen > _rxBuf.length) break;
+        if (channel == 0 && pktLen > 0) {
+          final rtp = Uint8List.fromList(
+            _rxBuf.sublist(consumed + 4, consumed + 4 + pktLen),
+          );
+          final units = _reassembler.feedPacket(
+            rtp,
+            sourceTag: 'RTSP:$port$path',
+            isHevc: _isHevc,
+          );
+          for (final u in units) {
+            onUnit(u);
+          }
+        }
+        consumed += 4 + pktLen;
+        continue;
+      }
+
+      // Texto RTSP ("RTSP/1.0 ...")
+      if (consumed + 4 <= _rxBuf.length &&
+          _rxBuf[consumed] == 0x52 &&
+          _rxBuf[consumed + 1] == 0x54 &&
+          _rxBuf[consumed + 2] == 0x53 &&
+          _rxBuf[consumed + 3] == 0x50) {
+        int hdrEndByte = -1;
+        for (int idx = consumed; idx + 3 < _rxBuf.length; idx++) {
+          if (_rxBuf[idx] == 0x0D &&
+              _rxBuf[idx + 1] == 0x0A &&
+              _rxBuf[idx + 2] == 0x0D &&
+              _rxBuf[idx + 3] == 0x0A) {
+            hdrEndByte = idx;
+            break;
+          }
+        }
+        if (hdrEndByte < 0) break;
+
+        final headers = utf8.decode(
+          _rxBuf.sublist(consumed, hdrEndByte),
+          allowMalformed: true,
+        );
+        final lower = headers.toLowerCase();
+        int contentLen = 0;
+        final clMatch = RegExp(r'content-length:\s*(\d+)').firstMatch(lower);
+        if (clMatch != null) {
+          contentLen = int.tryParse(clMatch.group(1) ?? '0') ?? 0;
+        }
+        final hdrByteLen = (hdrEndByte - consumed) + 4;
+        if (consumed + hdrByteLen + contentLen > _rxBuf.length) break;
+
+        final bodyBytes = _rxBuf.sublist(
+          consumed + hdrByteLen,
+          consumed + hdrByteLen + contentLen,
+        );
+        final body = utf8.decode(bodyBytes, allowMalformed: true);
+        _handleRtspResponse(headers, body);
+        consumed += hdrByteLen + contentLen;
+        continue;
+      }
+
+      consumed++;
+    }
+
+    if (consumed > 0) {
+      _rxBuf.removeRange(0, consumed);
+    }
+  }
+
+  void _handleRtspResponse(String headers, String body) {
+    final firstLine = headers.split('\r\n').first;
+    final statusMatch = RegExp(r'RTSP/\d+\.\d+\s+(\d+)').firstMatch(firstLine);
+    final code = int.tryParse(statusMatch?.group(1) ?? '200') ?? 200;
+
+    final sessMatch = RegExp(r'session:\s*([^;\r\n]+)', caseSensitive: false)
+        .firstMatch(headers);
+    if (sessMatch != null) {
+      _sessionId = sessMatch.group(1)!.trim();
+    }
+
+    if (body.isNotEmpty) {
+      _parseSdp(body);
+    }
+
+    if (_stage == 'setup' && code == 461 && !_udpFallbackTried) {
+      _udpFallbackTried = true;
+      _setupUdpTransport();
+      return;
+    }
+
+    if (code >= 400) {
+      close();
+      return;
+    }
+
+    if (_stage == 'options') {
+      _stage = 'describe';
+      _sendRequest('DESCRIBE', _rtspUrl, 'Accept: application/sdp\r\n');
+    } else if (_stage == 'describe') {
+      _stage = 'setup';
+      final ctrl = _controlUrl.isEmpty ? _rtspUrl : _controlUrl;
+      _sendRequest(
+        'SETUP',
+        ctrl,
+        'Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n',
+      );
+    } else if (_stage == 'setup') {
+      _stage = 'play';
+      _sendRequest('PLAY', _rtspUrl, 'Range: npt=0.000-\r\n');
+    } else if (_stage == 'play') {
+      _stage = 'streaming';
+      onConnected?.call('RTSP :$port$path (${_isMjpeg ? "MJPEG" : (_isHevc ? "H.265" : "H.264")})');
+      _keepaliveTimer?.cancel();
+      _keepaliveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (!_closed) {
+          _sendRequest('GET_PARAMETER', _rtspUrl);
+        }
+      });
+    }
+  }
+
+  Future<void> _setupUdpTransport() async {
+    try {
+      _udpRtp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      _rtpPort = _udpRtp!.port;
+      _udpRtp!.listen((event) {
+        if (event == RawSocketEvent.read) {
+          while (true) {
+            final dg = _udpRtp?.receive();
+            if (dg == null) break;
+            final units = _reassembler.feedPacket(
+              dg.data,
+              sourceTag: 'RTSP-UDP:$port$path',
+              isHevc: _isHevc,
+            );
+            for (final u in units) {
+              onUnit(u);
+            }
+          }
+        }
+      });
+      final ctrl = _controlUrl.isEmpty ? _rtspUrl : _controlUrl;
+      _sendRequest(
+        'SETUP',
+        ctrl,
+        'Transport: RTP/AVP;unicast;client_port=$_rtpPort-${_rtpPort + 1}\r\n',
+      );
+    } catch (_) {
+      close();
+    }
+  }
+
+  void _parseSdp(String sdp) {
+    bool inVideo = false;
+    for (final rawLine in sdp.split(RegExp(r'\r?\n'))) {
+      final line = rawLine.trim();
+      final lower = line.toLowerCase();
+      if (lower.startsWith('m=video')) {
+        inVideo = true;
+        if (lower.contains(' 26') && !lower.contains(' 96')) {
+          _isMjpeg = true;
+        }
+      } else if (lower.startsWith('m=')) {
+        inVideo = false;
+      } else if (inVideo && lower.startsWith('a=rtpmap:')) {
+        if (lower.contains('jpeg/')) {
+          _isMjpeg = true;
+          _isHevc = false;
+        } else if (lower.contains('h265/') || lower.contains('hevc/')) {
+          _isMjpeg = false;
+          _isHevc = true;
+        } else if (lower.contains('h264/')) {
+          _isMjpeg = false;
+          _isHevc = false;
+        }
+      } else if (inVideo && lower.startsWith('a=control:')) {
+        final ctrl = line.substring(10).trim();
+        if (ctrl.startsWith('rtsp://')) {
+          _controlUrl = ctrl;
+        } else if (ctrl.isNotEmpty && ctrl != '*') {
+          _controlUrl =
+              '$_rtspUrl${_rtspUrl.endsWith('/') || ctrl.startsWith('/') ? '' : '/'}$ctrl';
+        }
+      } else if (inVideo && lower.startsWith('a=fmtp:')) {
+        for (final key in [
+          'sprop-parameter-sets=',
+          'sprop-sps=',
+          'sprop-pps=',
+        ]) {
+          final kIdx = line.indexOf(key);
+          if (kIdx < 0) continue;
+          final vStart = kIdx + key.length;
+          final semi = line.indexOf(';', vStart);
+          final val = semi < 0 ? line.substring(vStart) : line.substring(vStart, semi);
+          for (final b64 in val.split(',')) {
+            try {
+              final nal = base64Decode(b64.trim());
+              if (nal.isNotEmpty) {
+                _reassembler.pushCsdNal(nal, isHevc: _isHevc);
+              }
+            } catch (_) {}
+          }
+        }
+      }
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    _keepaliveTimer?.cancel();
+    _hbTimer?.cancel();
+    try {
+      await _tcp?.close();
+    } catch (_) {}
+    _tcp = null;
+    _udpRtp?.close();
+    _udpRtp = null;
+    _udpHeartbeat?.close();
+    _udpHeartbeat = null;
+  }
+}
+
+/// Cliente HTTP MJPEG leve em Dart puro (`/?action=stream`, `/video`, `/mjpeg`).
+class HttpMjpegClient {
+  final String host;
+  final int port;
+  final String path;
+  final VideoUnitCallback onUnit;
+  final void Function(String tag)? onConnected;
+
+  Socket? _tcp;
+  final BytesBuilder _buf = BytesBuilder(copy: false);
+  bool _inJpeg = false;
+  int _lastByte = -1;
+  bool _closed = false;
+  bool _announced = false;
+
+  HttpMjpegClient({
+    required this.host,
+    required this.port,
+    required this.path,
+    required this.onUnit,
+    this.onConnected,
+  });
+
+  Future<bool> start({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_closed) return false;
+    try {
+      _tcp = await Socket.connect(host, port, timeout: timeout);
+      if (_closed) {
+        await close();
+        return false;
+      }
+
+      _tcp!.listen(
+        _onData,
+        onError: (_) => close(),
+        onDone: () => close(),
+      );
+
+      final req = 'GET $path HTTP/1.1\r\n'
+          'Host: $host:$port\r\n'
+          'Connection: keep-alive\r\n\r\n';
+      _tcp!.add(utf8.encode(req));
+      return true;
+    } catch (_) {
+      await close();
+      return false;
+    }
+  }
+
+  void _onData(Uint8List chunk) {
+    if (_closed) return;
+    for (int i = 0; i < chunk.length; i++) {
+      final b = chunk[i];
+      if (!_inJpeg) {
+        if (_lastByte == 0xFF && b == 0xD8) {
+          _buf.clear();
+          _buf.addByte(0xFF);
+          _buf.addByte(0xD8);
+          _inJpeg = true;
+        }
+      } else {
+        if (_buf.length > 1500 * 1024) {
+          _buf.clear();
+          _inJpeg = false;
+        } else {
+          _buf.addByte(b);
+          if (_lastByte == 0xFF && b == 0xD9 && _buf.length >= 4) {
+            final bytes = _buf.takeBytes();
+            _inJpeg = false;
+            if (!_announced) {
+              _announced = true;
+              onConnected?.call('HTTP MJPEG :$port$path');
+            }
+            onUnit(DecodedVideoUnit(
+              kind: VideoPayloadKind.jpeg,
+              data: bytes,
+              transportTag: 'HTTP MJPEG :$port$path',
+            ));
+          }
+        }
+      }
+      _lastByte = b;
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    try {
+      await _tcp?.close();
+    } catch (_) {}
+    _tcp = null;
+  }
+}
+
+/// Cliente Lewei TCP:7060 (`lewei_cmd\0`) entregando H.264 Annex-B.
+class LeweiTcpClient {
+  final String host;
+  final int port;
+  final VideoUnitCallback onUnit;
+  final void Function(String tag)? onConnected;
+
+  Socket? _tcp;
+  Timer? _keepalive;
+  final LeweiTcpParser _parser = LeweiTcpParser();
+  bool _closed = false;
+  bool _announced = false;
+
+  LeweiTcpClient({
+    required this.host,
+    this.port = 7060,
+    required this.onUnit,
+    this.onConnected,
+  });
+
+  Future<bool> start({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_closed) return false;
+    try {
+      _tcp = await Socket.connect(host, port, timeout: timeout);
+      if (_closed) {
+        await close();
+        return false;
+      }
+
+      _tcp!.listen(
+        (data) {
+          if (_closed) return;
+          final units = _parser.feed(data);
+          if (units.isNotEmpty && !_announced) {
+            _announced = true;
+            onConnected?.call('Lewei TCP:$port H.264');
+          }
+          for (final u in units) {
+            onUnit(u);
+          }
+        },
+        onError: (_) => close(),
+        onDone: () => close(),
+      );
+
+      // Command 2 arg 1 = Start HD stream
+      _tcp!.add(L900ProtocolConfig.buildLeweiCmd(2, 1));
+      _keepalive?.cancel();
+      _keepalive = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!_closed) {
+          try {
+            _tcp?.add(L900ProtocolConfig.buildLeweiCmd(1, 0));
+          } catch (_) {}
+        }
+      });
+      return true;
+    } catch (_) {
+      await close();
+      return false;
+    }
+  }
+
+  Future<void> close() async {
+    _closed = true;
+    _keepalive?.cancel();
+    try {
+      _tcp?.add(L900ProtocolConfig.buildLeweiCmd(3, 0));
+      await _tcp?.close();
+    } catch (_) {}
+    _tcp = null;
+  }
+}

@@ -6,15 +6,18 @@ import '../../core/models/flight_settings.dart';
 import '../../core/theme/dji_theme.dart';
 
 /// Feed da câmera em tela cheia:
-/// - Quando conectado ao L900 real: exibe os frames recebidos via UDP/TCP.
-/// - No Modo Simulador: exibe uma paisagem aérea 4K realista que responde ao
-///   Roll, Pitch, Zoom digital e compensação de exposição (EV) do drone.
+/// - Quando conectado ao L900 real: exibe os frames decodificados em tempo real ou
+///   o estado honesto de busca/negociação da câmera (sem mascarar com imagem de simulador).
+/// - No Modo Simulador: exibe a paisagem aérea fotorrealista respondendo ao Roll, Pitch, Zoom e EV.
 class DroneCameraFeed extends StatefulWidget {
   final DroneTelemetry telemetry;
   final FlightSettings settings;
   final Uint8List? liveFrame;
   final bool isSimulated;
   final bool visualFollowActive;
+  final String cameraStatusText;
+  final int videoPacketsReceived;
+  final VoidCallback? onRetryCamera;
 
   const DroneCameraFeed({
     super.key,
@@ -23,6 +26,9 @@ class DroneCameraFeed extends StatefulWidget {
     required this.liveFrame,
     required this.isSimulated,
     required this.visualFollowActive,
+    this.cameraStatusText = 'Buscando stream de vídeo...',
+    this.videoPacketsReceived = 0,
+    this.onRetryCamera,
   });
 
   @override
@@ -54,24 +60,28 @@ class _DroneCameraFeedState extends State<DroneCameraFeed> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // 1. Feed de vídeo real ou cena aérea fotorrealista do simulador
+          // 1. Feed de vídeo real ou cena aérea do simulador
           ClipRect(
             child: Transform.translate(
-              offset: Offset(0, pitchOffsetY),
+              offset: Offset(0, widget.isSimulated ? pitchOffsetY : 0.0),
               child: Transform.rotate(
                 angle: widget.isSimulated ? rollRad : 0.0,
                 child: Transform.scale(
                   scale: widget.isSimulated ? (zoom * 1.08) : zoom,
-                  child: widget.liveFrame != null && !widget.isSimulated
-                      ? Image.memory(
-                          widget.liveFrame!,
-                          fit: BoxFit.cover,
-                          gaplessPlayback: true,
-                        )
-                      : Image.asset(
+                  child: widget.isSimulated
+                      ? Image.asset(
                           'assets/images/sim_aerial_scene.jpg',
                           fit: BoxFit.cover,
-                        ),
+                        )
+                      : (widget.liveFrame != null
+                          ? Image.memory(
+                              widget.liveFrame!,
+                              fit: BoxFit.cover,
+                              gaplessPlayback: true,
+                              errorBuilder: (_, __, ___) =>
+                                  _buildWaitingCameraView(),
+                            )
+                          : _buildWaitingCameraView()),
                 ),
               ),
             ),
@@ -88,7 +98,7 @@ class _DroneCameraFeedState extends State<DroneCameraFeed> {
               ),
             ),
 
-          // 2. Grade dos terços + diagonais finíssimas (Pág. 4 do PDF)
+          // 2. Grade dos terços + diagonais finíssimas
           if (widget.settings.showGridlines)
             IgnorePointer(
               child: CustomPaint(painter: _GridOverlayPainter()),
@@ -144,6 +154,109 @@ class _DroneCameraFeedState extends State<DroneCameraFeed> {
             ),
         ],
       ),
+    );
+  }
+
+  Widget _buildWaitingCameraView() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 220 || constraints.maxHeight < 140;
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: RadialGradient(
+              center: Alignment.center,
+              radius: 1.1,
+              colors: [Color(0xFF141923), Color(0xFF07090D)],
+            ),
+          ),
+          child: Center(
+            child: compact
+                ? const Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: DjiTheme.primaryBlue,
+                        ),
+                      ),
+                      SizedBox(height: 6),
+                      Text(
+                        'Sem vídeo',
+                        style: TextStyle(color: Colors.white70, fontSize: 10),
+                      ),
+                    ],
+                  )
+                : Container(
+                    constraints: const BoxConstraints(maxWidth: 340),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 18, vertical: 14),
+                    decoration: BoxDecoration(
+                      color: const Color(0x9910131A),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: DjiTheme.primaryBlue,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        const Text(
+                          'Aguardando vídeo do L900',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          widget.cameraStatusText,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                              color: Colors.white70, fontSize: 11.5),
+                        ),
+                        if (widget.videoPacketsReceived > 0) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Pacotes de vídeo recebidos: ${widget.videoPacketsReceived}',
+                            style: const TextStyle(
+                                color: DjiTheme.djiYellow, fontSize: 10.5),
+                          ),
+                        ],
+                        if (widget.onRetryCamera != null) ...[
+                          const SizedBox(height: 10),
+                          OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              side: const BorderSide(color: Colors.white24),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 6),
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: widget.onRetryCamera,
+                            icon: const Icon(Icons.refresh, size: 15),
+                            label: const Text(
+                              'Reconectar câmera',
+                              style: TextStyle(fontSize: 11.5),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+          ),
+        );
+      },
     );
   }
 }

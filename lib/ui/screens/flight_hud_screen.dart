@@ -116,6 +116,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             liveFrame: ctrl.latestVideoFrame,
             isSimulated: ctrl.connectionMode == DroneConnectionMode.simulator,
             visualFollowActive: ctrl.visualFollowActive,
+            cameraStatusText: ctrl.diagnostics.cameraStatusText,
+            videoPacketsReceived: ctrl.diagnostics.videoPacketsReceived,
+            onRetryCamera: () => ctrl.reconnect(),
           ),
 
           // Gradientes sutis de topo e rodapé
@@ -535,11 +538,23 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
 
                 // Disparador Grande Circular DJI Fly
                 GestureDetector(
-                  onTap: () {
+                  onTap: () async {
                     if (_captureMode == CameraCaptureMode.photo) {
-                      ctrl.capturePhoto();
+                      await ctrl.capturePhoto();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            duration: Duration(seconds: 1),
+                            backgroundColor: Color(0xEB10131A),
+                            content: Text(
+                              'Foto salva no Álbum!',
+                              style: TextStyle(color: Colors.white, fontSize: 12),
+                            ),
+                          ),
+                        );
+                      }
                     } else {
-                      ctrl.toggleRecording();
+                      await ctrl.toggleRecording();
                     }
                   },
                   child: Container(
@@ -558,12 +573,31 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                             ? Colors.white
                             : DjiTheme.djiRed,
                         borderRadius: BorderRadius.circular(
-                            t.isRecording ? 6 : 24),
+                            ctrl.isRecordingActive ? 6 : 24),
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 12),
+                if (ctrl.isRecordingActive) ...[
+                  const SizedBox(height: 5),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: DjiTheme.djiRed.withValues(alpha: 0.9),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      'REC ${(ctrl.activeRecordingSeconds ~/ 60).toString().padLeft(2, '0')}:${(ctrl.activeRecordingSeconds % 60).toString().padLeft(2, '0')}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
 
                 // Botão Reprodução / Álbum (▶)
                 GestureDetector(

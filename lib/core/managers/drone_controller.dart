@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import '../models/drone_telemetry.dart';
@@ -29,6 +31,7 @@ class DroneController extends ChangeNotifier {
   Timer? _controlLoopTimer;
   Timer? _rthCountdownTimer;
   Timer? _followMeTimer;
+  Timer? _recordingTimer;
 
   Uint8List? _latestVideoFrame;
   ControlInput _rawStickInput = const ControlInput();
@@ -38,6 +41,15 @@ class DroneController extends ChangeNotifier {
   int _autoRthCountdownSec = 0;
   bool _autoRthTriggeredThisFlight = false;
   bool _rthCancelledByPilot = false;
+
+  // Gravação local de quadros de câmera
+  bool _isRecordingLocal = false;
+  DateTime? _recordingStartedAt;
+  int _activeRecordingSeconds = 0;
+  String? _activeRecordingDir;
+  String? _activeRecordingId;
+  int _recordedFrameCount = 0;
+  DateTime? _lastSavedClipFrameAt;
 
   // Follow Me
   bool _visualFollowActive = false;
@@ -65,6 +77,8 @@ class DroneController extends ChangeNotifier {
   L900LinkDiagnostics get diagnostics => _diagnostics;
   int get autoRthCountdownSec => _autoRthCountdownSec;
   bool get isAutoRthCountdownActive => _autoRthCountdownSec > 0;
+  bool get isRecordingActive => _isRecordingLocal || _telemetry.isRecording;
+  int get activeRecordingSeconds => _activeRecordingSeconds;
   bool get visualFollowActive => _visualFollowActive;
   List<WaypointItem> get waypoints => List.unmodifiable(_waypoints);
   int? get selectedWaypointIndex => _selectedWaypointIndex;
@@ -137,10 +151,20 @@ class DroneController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setConnectionMode(DroneConnectionMode mode) async {
-    if (_connectionMode == mode) return;
+  Future<void> setConnectionMode(
+    DroneConnectionMode mode, {
+    bool forceReconnect = false,
+  }) async {
+    if (_connectionMode == mode && !forceReconnect) return;
     await disconnect();
+    await _telemetrySub?.cancel();
+    await _videoSub?.cancel();
+    await _diagSub?.cancel();
+    _adapter.dispose();
+
     _connectionMode = mode;
+    _latestVideoFrame = null;
+    _diagnostics = const L900LinkDiagnostics();
     _adapter = mode == DroneConnectionMode.simulator
         ? SimulatorDroneAdapter()
         : L900UdpAdapter();
@@ -151,20 +175,19 @@ class DroneController extends ChangeNotifier {
     await _telemetrySub?.cancel();
     await _videoSub?.cancel();
     await _diagSub?.cancel();
+    _latestVideoFrame = null;
 
     _telemetrySub = _adapter.telemetryStream.listen(_onTelemetry);
-    _videoSub = _adapter.videoFrameStream.listen((frame) {
-      _latestVideoFrame = frame;
-      notifyListeners();
-    });
+    _videoSub = _adapter.videoFrameStream.listen(_onVideoFrame);
+
     if (_adapter is L900UdpAdapter) {
-      _diagSub = (_adapter as L900UdpAdapter).diagnosticsStream.listen((d) {
+      final udp = _adapter as L900UdpAdapter;
+      udp.updateHdPreference(_settings.hdVideoDefinition);
+      _diagSub = udp.diagnosticsStream.listen((d) {
         _diagnostics = d;
         notifyListeners();
       });
-    }
-
-    if (_adapter is SimulatorDroneAdapter) {
+    } else if (_adapter is SimulatorDroneAdapter) {
       (_adapter as SimulatorDroneAdapter)
           .setRthTargetAltitude(_settings.autoRthAltitudeMeters);
     }
@@ -177,20 +200,49 @@ class DroneController extends ChangeNotifier {
     return ok;
   }
 
+  Future<bool> reconnect() async {
+    await disconnect();
+    _latestVideoFrame = null;
+    return connect();
+  }
+
   Future<void> disconnect() async {
     _controlLoopTimer?.cancel();
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();
+    _recordingTimer?.cancel();
     _autoRthCountdownSec = 0;
+
+    if (_isRecordingLocal) {
+      await _finalizeRecording();
+    }
     await _saveFlightLogIfNeeded();
     await _adapter.disconnect();
+    notifyListeners();
+  }
+
+  void _onVideoFrame(Uint8List frame) {
+    _latestVideoFrame = frame;
+    if (_isRecordingLocal &&
+        _activeRecordingDir != null &&
+        _recordedFrameCount < 3600) {
+      final now = DateTime.now();
+      if (_lastSavedClipFrameAt == null ||
+          now.difference(_lastSavedClipFrameAt!).inMilliseconds >= 40) {
+        _lastSavedClipFrameAt = now;
+        _recordedFrameCount++;
+        final seq = _recordedFrameCount.toString().padLeft(6, '0');
+        final file = File('$_activeRecordingDir/frame_$seq.jpg');
+        unawaited(file.writeAsBytes(frame).catchError((_) => file));
+      }
+    }
     notifyListeners();
   }
 
   void _startControlLoop() {
     _controlLoopTimer?.cancel();
     _controlLoopTimer = Timer.periodic(
-      L900ProtocolConfig.controlLoopInterval, // 25 Hz
+      L900ProtocolConfig.controlLoopInterval, // 20 Hz
       (_) {
         final mult = _settings.speedMultiplier;
         final adjusted = ControlInput(
@@ -230,7 +282,6 @@ class DroneController extends ChangeNotifier {
       settings: _settings,
     );
 
-    // Dispara contagem regressiva de 5s para Auto-RTH se necessário
     if (_batterySnapshot.alertLevel == SmartBatteryAlertLevel.criticalAutoRth &&
         t.flightState != DroneFlightState.rthActive &&
         t.flightState != DroneFlightState.landing &&
@@ -332,7 +383,6 @@ class DroneController extends ChangeNotifier {
           targetAltitudeMeters: targetAltitudeMeters,
         );
       } catch (_) {
-        // Fallback no simulador caso GPS do dispositivo esteja indisponível
         await _adapter.updateFollowMeTarget(
           phoneLat: _telemetry.homeLatitude + 0.00012,
           phoneLng: _telemetry.homeLongitude + 0.00008,
@@ -388,15 +438,32 @@ class DroneController extends ChangeNotifier {
   Future<void> startWaypointsMission() => _adapter.startWaypoints(_waypoints);
   Future<void> pauseWaypointsMission() => _adapter.pauseWaypoints();
 
-  // Câmera & Álbum
+  // Câmera & Álbum (gravação real de quadros da câmera em disco)
   Future<void> capturePhoto() async {
     await _adapter.capturePhoto();
+    final id = DateTime.now().millisecondsSinceEpoch.toString();
+
+    Uint8List? bytesToSave = _latestVideoFrame;
+    if (bytesToSave == null &&
+        _connectionMode == DroneConnectionMode.simulator) {
+      try {
+        final data = await rootBundle.load('assets/images/sim_aerial_scene.jpg');
+        bytesToSave = data.buffer.asUint8List();
+      } catch (_) {}
+    }
+
+    String? savedPath;
+    if (bytesToSave != null && bytesToSave.isNotEmpty) {
+      savedPath = await _storage.savePhotoBytes(id, bytesToSave);
+    }
+
     final item = CapturedMediaItem(
-      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      id: id,
       title: 'L900_IMG_${_mediaItems.length + 1}.JPG',
       type: MediaType.photo,
       createdAt: DateTime.now(),
       resolution: _settings.hdVideoDefinition ? '4K' : '1080p',
+      filePath: savedPath,
     );
     _mediaItems.insert(0, item);
     await _storage.saveMedia(_mediaItems);
@@ -404,21 +471,76 @@ class DroneController extends ChangeNotifier {
   }
 
   Future<void> toggleRecording() async {
-    final next = !_telemetry.isRecording;
-    await _adapter.toggleVideoRecording(next);
-    if (!next) {
-      final item = CapturedMediaItem(
-        id: DateTime.now().millisecondsSinceEpoch.toString(),
-        title: 'L900_VID_${_mediaItems.length + 1}.MP4',
-        type: MediaType.video,
-        createdAt: DateTime.now(),
-        durationSeconds: 18,
-        resolution: _settings.hdVideoDefinition ? '1080p 60' : '720p 30',
-      );
-      _mediaItems.insert(0, item);
-      await _storage.saveMedia(_mediaItems);
+    final starting = !_isRecordingLocal;
+    await _adapter.toggleVideoRecording(starting);
+
+    if (starting) {
+      final id = DateTime.now().millisecondsSinceEpoch.toString();
+      _activeRecordingId = id;
+      _activeRecordingDir = await _storage.createRecordingDirectory(id);
+      _recordedFrameCount = 0;
+      _lastSavedClipFrameAt = null;
+      _recordingStartedAt = DateTime.now();
+      _activeRecordingSeconds = 0;
+      _isRecordingLocal = true;
+
+      if (_latestVideoFrame != null && _activeRecordingDir != null) {
+        _recordedFrameCount = 1;
+        final firstFile = File('$_activeRecordingDir/frame_000001.jpg');
+        unawaited(firstFile
+            .writeAsBytes(_latestVideoFrame!)
+            .catchError((_) => firstFile));
+      } else if (_connectionMode == DroneConnectionMode.simulator &&
+          _activeRecordingDir != null) {
+        try {
+          final data =
+              await rootBundle.load('assets/images/sim_aerial_scene.jpg');
+          _recordedFrameCount = 1;
+          final firstFile = File('$_activeRecordingDir/frame_000001.jpg');
+          await firstFile.writeAsBytes(data.buffer.asUint8List());
+        } catch (_) {}
+      }
+
+      _recordingTimer?.cancel();
+      _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!_isRecordingLocal || _recordingStartedAt == null) return;
+        _activeRecordingSeconds =
+            DateTime.now().difference(_recordingStartedAt!).inSeconds;
+        notifyListeners();
+      });
+    } else {
+      await _finalizeRecording();
     }
     notifyListeners();
+  }
+
+  Future<void> _finalizeRecording() async {
+    _recordingTimer?.cancel();
+    _recordingTimer = null;
+    final dur = _recordingStartedAt != null
+        ? DateTime.now().difference(_recordingStartedAt!).inSeconds.clamp(1, 36000)
+        : 1;
+    final id =
+        _activeRecordingId ?? DateTime.now().millisecondsSinceEpoch.toString();
+    final item = CapturedMediaItem(
+      id: id,
+      title: 'L900_VID_${_mediaItems.length + 1}.CLIP',
+      type: MediaType.video,
+      createdAt: DateTime.now(),
+      durationSeconds: dur,
+      resolution: _settings.hdVideoDefinition ? '1080p 60' : '720p 30',
+      filePath: _activeRecordingDir,
+      frameCount: _recordedFrameCount,
+    );
+    _isRecordingLocal = false;
+    _recordingStartedAt = null;
+    _activeRecordingSeconds = 0;
+    _activeRecordingDir = null;
+    _activeRecordingId = null;
+    _recordedFrameCount = 0;
+
+    _mediaItems.insert(0, item);
+    await _storage.saveMedia(_mediaItems);
   }
 
   Future<void> toggleMediaFavorite(String id) async {
@@ -430,9 +552,13 @@ class DroneController extends ChangeNotifier {
   }
 
   Future<void> deleteMedia(String id) async {
-    _mediaItems.removeWhere((m) => m.id == id);
-    await _storage.saveMedia(_mediaItems);
-    notifyListeners();
+    final idx = _mediaItems.indexWhere((m) => m.id == id);
+    if (idx != -1) {
+      await _storage.deleteMediaFiles(_mediaItems[idx]);
+      _mediaItems.removeAt(idx);
+      await _storage.saveMedia(_mediaItems);
+      notifyListeners();
+    }
   }
 
   Future<void> setGimbalTilt(double deg) => _adapter.setGimbalTilt(deg);
@@ -443,6 +569,8 @@ class DroneController extends ChangeNotifier {
     if (_adapter is SimulatorDroneAdapter) {
       (_adapter as SimulatorDroneAdapter)
           .setRthTargetAltitude(next.autoRthAltitudeMeters);
+    } else if (_adapter is L900UdpAdapter) {
+      (_adapter as L900UdpAdapter).updateHdPreference(next.hdVideoDefinition);
     }
     notifyListeners();
   }
@@ -458,8 +586,10 @@ class DroneController extends ChangeNotifier {
     _controlLoopTimer?.cancel();
     _rthCountdownTimer?.cancel();
     _followMeTimer?.cancel();
+    _recordingTimer?.cancel();
     _telemetrySub?.cancel();
     _videoSub?.cancel();
+    _diagSub?.cancel();
     _adapter.dispose();
     super.dispose();
   }

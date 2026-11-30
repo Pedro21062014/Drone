@@ -3,31 +3,33 @@ import 'package:flutter/services.dart';
 
 class WifiLinkInfo {
   final String ssid;
-  final String gatewayIp;
   final String localIp;
+  final String gatewayIp;
   final int rssi;
   final bool boundToWifi;
 
   const WifiLinkInfo({
     this.ssid = '',
-    this.gatewayIp = '',
     this.localIp = '',
-    this.rssi = -90,
+    this.gatewayIp = '',
+    this.rssi = -60,
     this.boundToWifi = false,
   });
+
+  bool get hasGateway => gatewayIp.isNotEmpty && gatewayIp != '0.0.0.0';
 }
 
-/// Ponte nativa para forçar tráfego UDP/TCP pela rede Wi-Fi do drone no Android
-/// (mesmo quando o 4G/5G está ligado e o Wi-Fi do drone não tem internet) e
-/// detectar automaticamente o IP de Gateway do L900.
+/// Bridge nativo com Android/iOS para:
+/// 1) Forçar tráfego UDP/TCP do app para a interface Wi-Fi do drone (mesmo sem internet).
+/// 2) Ler SSID, RSSI, IP local e IP real do gateway DHCP (via LinkProperties/dhcpInfo no Android e fallback por sub-rede no iOS).
 class WifiNetworkBridge {
   static const _channel = MethodChannel('com.skyfly.l900/wifi');
 
-  static Future<bool> bindToWifi() async {
-    if (!Platform.isAndroid) return true;
+  static Future<bool> bindProcessToDroneWifi() async {
+    if (!Platform.isAndroid) return false;
     try {
-      final ok = await _channel.invokeMethod<bool>('bindToWifi');
-      return ok ?? false;
+      final res = await _channel.invokeMethod<bool>('bindProcessToWifi');
+      return res ?? false;
     } catch (_) {
       return false;
     }
@@ -36,60 +38,108 @@ class WifiNetworkBridge {
   static Future<void> unbindWifi() async {
     if (!Platform.isAndroid) return;
     try {
-      await _channel.invokeMethod('unbindWifi');
+      await _channel.invokeMethod<void>('unbindWifi');
     } catch (_) {}
   }
 
   static Future<WifiLinkInfo> getWifiInfo({bool bindFirst = true}) async {
     bool bound = false;
+    if (bindFirst) {
+      bound = await bindProcessToDroneWifi();
+    }
+
     if (Platform.isAndroid) {
-      if (bindFirst) {
-        bound = await bindToWifi();
-      }
       try {
         final map = await _channel.invokeMapMethod<String, dynamic>('getWifiInfo');
         if (map != null) {
-          final gw = (map['gatewayIp'] as String?) ?? '';
-          final local = (map['localIp'] as String?) ?? '';
-          if (gw.isNotEmpty) {
+          final ssid = (map['ssid'] as String?) ?? '';
+          final localIp = (map['localIp'] as String?) ?? '';
+          final gatewayIp = (map['gatewayIp'] as String?) ?? '';
+          final rssi = (map['rssi'] as int?) ?? -60;
+          final nativeBound = (map['boundToWifi'] as bool?) ?? bound;
+          if (localIp.isNotEmpty || gatewayIp.isNotEmpty) {
+            final inferredGateway =
+                (gatewayIp.isNotEmpty && gatewayIp != '0.0.0.0')
+                    ? gatewayIp
+                    : _inferGatewayFromLocalIp(localIp);
             return WifiLinkInfo(
-              ssid: (map['ssid'] as String?) ?? '',
-              gatewayIp: gw,
-              localIp: local,
-              rssi: (map['rssi'] as int?) ?? -60,
-              boundToWifi: bound,
+              ssid: ssid,
+              localIp: localIp,
+              gatewayIp: inferredGateway,
+              rssi: rssi,
+              boundToWifi: nativeBound,
             );
           }
         }
       } catch (_) {}
     }
 
-    // Fallback multiplataforma (iOS + Android): inspeciona interfaces locais
+    // Fallback via NetworkInterface (iOS ou Android sem permissão de localização)
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
+
+      String bestLocal = '';
+      String bestGw = '';
+      int bestScore = -1;
+
       for (final iface in interfaces) {
         final name = iface.name.toLowerCase();
-        if (name.contains('wlan') || name.contains('en0') || name.contains('wifi')) {
-          for (final addr in iface.addresses) {
-            final ip = addr.address;
-            final parts = ip.split('.');
-            if (parts.length == 4) {
-              return WifiLinkInfo(
-                ssid: name,
-                localIp: ip,
-                gatewayIp: '${parts[0]}.${parts[1]}.${parts[2]}.1',
-                rssi: -55,
-                boundToWifi: bound,
-              );
-            }
+        // Ignora interfaces celulares/VPN/túneis
+        if (name.contains('pdp') ||
+            name.contains('rmnet') ||
+            name.contains('ccmni') ||
+            name.contains('tun') ||
+            name.contains('utun') ||
+            name.contains('ppp')) {
+          continue;
+        }
+        for (final addr in iface.addresses) {
+          final ip = addr.address;
+          final parts = ip.split('.');
+          if (parts.length != 4) continue;
+          final score = _scoreDroneSubnet(ip, name);
+          if (score > bestScore) {
+            bestScore = score;
+            bestLocal = ip;
+            bestGw = _inferGatewayFromLocalIp(ip);
           }
         }
+      }
+
+      if (bestLocal.isNotEmpty) {
+        return WifiLinkInfo(
+          localIp: bestLocal,
+          gatewayIp: bestGw,
+          boundToWifi: bound,
+        );
       }
     } catch (_) {}
 
     return WifiLinkInfo(boundToWifi: bound);
+  }
+
+  static int _scoreDroneSubnet(String ip, String ifaceName) {
+    int score = 0;
+    if (ifaceName.contains('en') || ifaceName.contains('wlan')) score += 10;
+    if (ip.startsWith('192.168.80.')) return score + 100; // JieLi / HF / RxDrone
+    if (ip.startsWith('192.168.169.')) return score + 95; // FLOW-UFO / BL60x
+    if (ip.startsWith('192.168.1.')) return score + 90; // KY-UFO / CooingDV / L900
+    if (ip.startsWith('192.168.8.')) return score + 85; // L900 Pro lote alternativo
+    if (ip.startsWith('192.168.0.')) return score + 80; // Lewei / L900
+    if (ip.startsWith('192.168.4.')) return score + 75;
+    if (ip.startsWith('192.168.')) return score + 50;
+    if (ip.startsWith('172.16.')) return score + 40;
+    return score + 10;
+  }
+
+  static String _inferGatewayFromLocalIp(String localIp) {
+    final parts = localIp.split('.');
+    if (parts.length == 4) {
+      return '${parts[0]}.${parts[1]}.${parts[2]}.1';
+    }
+    return '';
   }
 }

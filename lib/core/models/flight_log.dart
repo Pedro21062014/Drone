@@ -52,6 +52,8 @@ class CapturedMediaItem {
   final int durationSeconds;
   final bool isFavorite;
   final String resolution;
+  final String? filePath;
+  final int frameCount;
 
   const CapturedMediaItem({
     required this.id,
@@ -61,17 +63,26 @@ class CapturedMediaItem {
     this.durationSeconds = 0,
     this.isFavorite = false,
     this.resolution = '1080p',
+    this.filePath,
+    this.frameCount = 0,
   });
 
-  CapturedMediaItem copyWith({bool? isFavorite}) {
+  CapturedMediaItem copyWith({
+    bool? isFavorite,
+    String? filePath,
+    int? durationSeconds,
+    int? frameCount,
+  }) {
     return CapturedMediaItem(
       id: id,
       title: title,
       type: type,
       createdAt: createdAt,
-      durationSeconds: durationSeconds,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
       isFavorite: isFavorite ?? this.isFavorite,
       resolution: resolution,
+      filePath: filePath ?? this.filePath,
+      frameCount: frameCount ?? this.frameCount,
     );
   }
 
@@ -83,6 +94,8 @@ class CapturedMediaItem {
         'durationSeconds': durationSeconds,
         'isFavorite': isFavorite,
         'resolution': resolution,
+        if (filePath != null) 'filePath': filePath,
+        'frameCount': frameCount,
       };
 
   factory CapturedMediaItem.fromJson(Map<String, dynamic> json) =>
@@ -94,5 +107,7 @@ class CapturedMediaItem {
         durationSeconds: json['durationSeconds'] as int? ?? 0,
         isFavorite: json['isFavorite'] as bool? ?? false,
         resolution: json['resolution'] as String? ?? '1080p',
+        filePath: json['filePath'] as String?,
+        frameCount: json['frameCount'] as int? ?? 0,
       );
 }
