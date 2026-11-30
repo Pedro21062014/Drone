@@ -138,8 +138,6 @@ class _DjiStickPadState extends State<_DjiStickPad> {
 
   @override
   Widget build(BuildContext context) {
-    final accent = _active ? const Color(0xFF1A96FF) : Colors.white;
-
     return GestureDetector(
       onPanStart: (d) {
         HapticFeedback.selectionClick();
@@ -154,16 +152,13 @@ class _DjiStickPadState extends State<_DjiStickPad> {
         child: Stack(
           alignment: Alignment.center,
           children: [
-            // Base vetorial estilo DJI (anel duplo fino + cruz de precisão + vetor)
+            // Base vetorial limpa (anel duplo fino + cruz sutil, sem linha azul)
             CustomPaint(
               size: const Size(_radius * 2, _radius * 2),
-              painter: _DjiStickBasePainter(
-                knobOffset: _knob,
-                active: _active,
-              ),
+              painter: _DjiStickBasePainter(active: _active),
             ),
 
-            // 4 ícones direcionais minimalistas (sem texto poluindo)
+            // 4 ícones direcionais minimalistas
             Positioned(
               top: 6,
               child: Icon(
@@ -205,7 +200,7 @@ class _DjiStickPadState extends State<_DjiStickPad> {
               ),
             ),
 
-            // Knob minimalista estilo DJI Fly / Virtual Flight
+            // Knob branco fosco translúcido limpo
             Transform.translate(
               offset: _knob,
               child: Container(
@@ -213,29 +208,25 @@ class _DjiStickPadState extends State<_DjiStickPad> {
                 height: _knobSize,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: _active
-                      ? const Color(0xFF1A96FF).withValues(alpha: 0.35)
-                      : Colors.white.withValues(alpha: 0.22),
+                  color: Colors.white.withValues(alpha: _active ? 0.32 : 0.22),
                   border: Border.all(
-                    color: accent.withValues(alpha: _active ? 0.95 : 0.85),
+                    color: Colors.white.withValues(alpha: _active ? 0.95 : 0.82),
                     width: 2.0,
                   ),
                   boxShadow: [
                     BoxShadow(
-                      color: _active
-                          ? const Color(0xFF1A96FF).withValues(alpha: 0.45)
-                          : Colors.black.withValues(alpha: 0.35),
+                      color: Colors.black.withValues(alpha: 0.35),
                       blurRadius: 10,
                     ),
                   ],
                 ),
                 alignment: Alignment.center,
                 child: Container(
-                  width: 10,
-                  height: 10,
+                  width: 9,
+                  height: 9,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: accent.withValues(alpha: 0.9),
+                    color: Colors.white.withValues(alpha: 0.92),
                   ),
                 ),
               ),
@@ -248,36 +239,30 @@ class _DjiStickPadState extends State<_DjiStickPad> {
 }
 
 class _DjiStickBasePainter extends CustomPainter {
-  final Offset knobOffset;
   final bool active;
 
-  _DjiStickBasePainter({required this.knobOffset, required this.active});
+  _DjiStickBasePainter({required this.active});
 
   @override
   void paint(Canvas canvas, Size size) {
     final center = Offset(size.width / 2, size.height / 2);
     final r = size.width / 2;
 
-    // Disco translúcido escuro muito suave
     canvas.drawCircle(
       center,
       r - 1,
-      Paint()..color = Colors.black.withValues(alpha: active ? 0.32 : 0.20),
+      Paint()..color = Colors.black.withValues(alpha: active ? 0.30 : 0.20),
     );
 
-    // Anel externo fino
     canvas.drawCircle(
       center,
       r - 1,
       Paint()
-        ..color = active
-            ? const Color(0xFF1A96FF).withValues(alpha: 0.75)
-            : Colors.white.withValues(alpha: 0.32)
+        ..color = Colors.white.withValues(alpha: active ? 0.55 : 0.32)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.2,
     );
 
-    // Anel interno sutil
     canvas.drawCircle(
       center,
       r * 0.56,
@@ -287,7 +272,6 @@ class _DjiStickBasePainter extends CustomPainter {
         ..strokeWidth = 0.8,
     );
 
-    // Eixos centrais finíssimos
     final axisPaint = Paint()
       ..color = Colors.white.withValues(alpha: 0.12)
       ..strokeWidth = 0.8;
@@ -301,21 +285,9 @@ class _DjiStickBasePainter extends CustomPainter {
       Offset(center.dx, center.dy + r * 0.52),
       axisPaint,
     );
-
-    // Linha vetorial ativa quando o piloto move o joystick
-    if (active && knobOffset.distance > 2) {
-      canvas.drawLine(
-        center,
-        center + knobOffset,
-        Paint()
-          ..color = const Color(0xFF1A96FF).withValues(alpha: 0.75)
-          ..strokeWidth = 2.0
-          ..strokeCap = StrokeCap.round,
-      );
-    }
   }
 
   @override
   bool shouldRepaint(covariant _DjiStickBasePainter oldDelegate) =>
-      oldDelegate.knobOffset != knobOffset || oldDelegate.active != active;
+      oldDelegate.active != active;
 }

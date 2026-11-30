@@ -1,60 +1,119 @@
 enum L900ProtocolProfile {
+  rxDroneFhGps, // Protocolo EXATO extraído do RxDrone 1.0.34 (FH< UDP:3456 + JieLi CTP TCP:3333 -> UDP:6666/2224)
   autoDetect,
-  rxDroneStandard, // 192.168.1.1 / 172.16.10.1 UDP 8800/8080/50000
-  lewei5G, // TCP 7060 (lewei_cmd) + UDP 50000 + UDP 40000
-  fullhanVison, // 172.16.10.1 UDP 8080 + TCP 8888
-  flowUfo, // 192.168.169.1 UDP 8800/8801
-  cooingDv, // 192.168.1.1 UDP 7099 + RTSP 7070
+  lewei5G,
+  fullhanVison,
+  flowUfo,
+  cooingDv,
 }
 
+/// Constantes reais extraídas do APK oficial RxDrone 1.0.34 (`ProtocolOfGPS` & `UDPClientGPS`).
 class L900ProtocolConfig {
-  /// IP padrão (sobrescrito automaticamente pelo Gateway Wi-Fi detectado)
+  /// IP padrão (sobrescrito automaticamente pelo Gateway Wi-Fi detectado: 192.168.1.1 / 192.168.80.1 / 192.168.8.1)
   static String droneIp = '192.168.1.1';
-  static int controlUdpPort = 8800;
-  static int telemetryUdpPort = 8801;
-  static int videoUdpPort = 8888;
-  static int commandTcpPort = 7060;
-  static L900ProtocolProfile activeProfile = L900ProtocolProfile.autoDetect;
 
-  static const Duration controlLoopInterval = Duration(milliseconds: 40); // 25 Hz
+  /// Porta UDP REAL do `com.task.UDPClientGPS` (DEBUG_PORT = 3456)
+  static int controlUdpPort = 3456;
 
-  static const int frameHeader1 = 0x66;
-  static const int frameHeader2 = 0x80;
-  static const int frameFooter = 0x99;
-  static const int stickNeutral = 0x80;
+  /// Porta TCP REAL do protocolo JieLi CTP para abrir a câmera (`OPEN_RT_STREAM`)
+  static int ctpTcpPort = 3333;
 
-  static const int flagTakeoff = 0x01;
-  static const int flagLand = 0x02;
-  static const int flagEmergencyStop = 0x04;
-  static const int flagRth = 0x08;
-  static const int flagHeadless = 0x10;
-  static const int flagGyroCalib = 0x20;
-  static const int flagCompassCalib = 0x40;
+  /// Portas UDP REAIS de recepção do stream de vídeo RTP/JPEG do RxDrone
+  static int videoUdpPortPrimary = 6666;
+  static int videoUdpPortSecondary = 2224;
 
-  /// Payloads de inicialização de vídeo das famílias mais comuns no L900/RX Drone
-  static const List<int> videoStartFlowUfo = [0xEF, 0x00, 0x04, 0x00];
-  static const List<int> videoStartCooingDv = [0x01, 0x01];
-  static const List<int> videoStartFullhan = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x25, 0x25];
+  static L900ProtocolProfile activeProfile = L900ProtocolProfile.rxDroneFhGps;
 
-  static const List<int> cmdTakePhoto = [0x66, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x99];
-  static const List<int> cmdToggleRecord = [0x66, 0x80, 0x80, 0x80, 0x80, 0x80, 0x81, 0x81, 0x99];
-  static const List<int> cmdSwitchCamera = [0x66, 0x80, 0x80, 0x80, 0x80, 0x80, 0x82, 0x82, 0x99];
+  /// Intervalo real do `startGpsUdp(50)` no RxDrone = 50 ms (20 Hz)
+  static const Duration controlLoopInterval = Duration(milliseconds: 50);
 
-  /// Gera pacote binário de 46 bytes do protocolo Lewei (`lewei_cmd\0` + 9 uint32 LE)
-  static List<int> buildLeweiCmd(int cmdId, {int arg1 = 1}) {
-    final buf = List<int>.filled(46, 0);
-    const magic = 'lewei_cmd';
-    for (int i = 0; i < magic.length; i++) {
-      buf[i] = magic.codeUnitAt(i);
+  // Cabeçalho binário EXATO de `com.fh.util.ProtocolOfGPS`: "FH<" (0x46 0x48 0x3C)
+  static const int fhHeader0 = 0x46; // 'F'
+  static const int fhHeader1 = 0x48; // 'H'
+  static const int fhHeader2 = 0x3C; // '<'
+
+  // CMD de Joysticks (`packagingRocker` -> 11 bytes)
+  static const int cmdRocker = 0x6A; // 106
+
+  // Comandos GPS exatos (`packageGpsSMessage` -> 8 bytes: funcPosi + funcData)
+  static const int funcPosiFlight = 0x68; // 104
+  static const int funcDataTakeoff = 0x01;
+  static const int funcDataLand = 0x02;
+  static const int funcDataStop = 0x04;
+  static const int funcDataRth = 0x08;
+
+  static const int funcPosiUnlock = 0x67; // 103
+  static const int funcDataUnlock = 0x00;
+
+  static const int funcPosiCalib = 0x66; // 102
+  static const int funcDataCalibCompass = 0x02;
+  static const int funcDataCalibGyro = 0x03;
+
+  /// Monta pacote binário de 11 bytes IDÊNTICO a `ProtocolOfGPS.packagingRocker()`:
+  /// [0x46, 0x48, 0x3C, 0x6A, 0x04, 0x00, pitch, roll, throttle, yaw, checksum]
+  static List<int> buildFhRockerPacket({
+    required int roll,
+    required int pitch,
+    required int throttle,
+    required int yaw,
+  }) {
+    final pkt = <int>[
+      fhHeader0,
+      fhHeader1,
+      fhHeader2,
+      cmdRocker,
+      0x04,
+      0x00,
+      pitch & 0xFF, // channel2
+      roll & 0xFF, // channel1
+      throttle & 0xFF, // channel3
+      yaw & 0xFF, // channel4
+      0x00,
+    ];
+    pkt[10] = _fhXorChecksum(pkt, 3, 7);
+    return pkt;
+  }
+
+  /// Monta pacote binário de 8 bytes IDÊNTICO a `ProtocolOfGPS.packageGpsSMessage()`:
+  /// [0x46, 0x48, 0x3C, funcPosi, 0x01, 0x00, funcData, checksum]
+  static List<int> buildFhCommandPacket(int funcPosi, int funcData) {
+    final pkt = <int>[
+      fhHeader0,
+      fhHeader1,
+      fhHeader2,
+      funcPosi & 0xFF,
+      0x01,
+      0x00,
+      funcData & 0xFF,
+      0x00,
+    ];
+    pkt[7] = _fhXorChecksum(pkt, 3, 4);
+    return pkt;
+  }
+
+  static int _fhXorChecksum(List<int> buf, int offset, int length) {
+    int sum = 0;
+    for (int i = 0; i < length; i++) {
+      sum = (sum ^ (buf[offset + i] & 0xFF)) & 0xFF;
     }
-    // cmdId em offset 10 (little-endian 32-bit)
-    buf[10] = cmdId & 0xFF;
-    buf[11] = (cmdId >> 8) & 0xFF;
-    buf[12] = (cmdId >> 16) & 0xFF;
-    buf[13] = (cmdId >> 24) & 0xFF;
-    // arg1 em offset 14
-    buf[14] = arg1 & 0xFF;
-    buf[15] = (arg1 >> 8) & 0xFF;
-    return buf;
+    return sum;
+  }
+
+  /// Constrói frame binário do protocolo JieLi CTP (`CTP:` + topicLen LE + topic + jsonLen LE + json)
+  static List<int> buildJieliCtpFrame(String topic, String jsonPayload) {
+    final topicBytes = topic.codeUnits;
+    final jsonBytes = jsonPayload.codeUnits;
+    final out = <int>[
+      0x43, 0x54, 0x50, 0x3A, // "CTP:"
+      topicBytes.length & 0xFF,
+      (topicBytes.length >> 8) & 0xFF,
+      ...topicBytes,
+      jsonBytes.length & 0xFF,
+      (jsonBytes.length >> 8) & 0xFF,
+      (jsonBytes.length >> 16) & 0xFF,
+      (jsonBytes.length >> 24) & 0xFF,
+      ...jsonBytes,
+    ];
+    return out;
   }
 }

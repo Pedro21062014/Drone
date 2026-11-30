@@ -109,7 +109,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // 1. FEED DE VÍDEO EM TELA CHEIA
+          // 1. FEED DE VÍDEO EM TELA CHEIA (atrás do notch/câmera)
           DroneCameraFeed(
             telemetry: t,
             settings: s,
@@ -118,7 +118,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             visualFollowActive: ctrl.visualFollowActive,
           ),
 
-          // Gradientes sutis de topo e rodapé (exatamente como DJI Fly)
+          // Gradientes sutis de topo e rodapé
           Positioned(
             top: 0,
             left: 0,
@@ -154,18 +154,28 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             ),
           ),
 
-          // 2. JOYSTICKS VIRTUAIS (quando ativados)
-          if (s.showVirtualJoysticks)
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 42),
-                child: DualVirtualJoysticks(
-                  stickMode: s.stickMode,
-                  onChanged: ctrl.updateStickInput,
-                ),
-              ),
-            ),
+          // OVERLAYS DO HUD COM SafeArea LATERAL (evita que a câmera frontal / notch tampe os botões!)
+          SafeArea(
+            left: true,
+            right: true,
+            top: false,
+            bottom: false,
+            minimum: const EdgeInsets.symmetric(horizontal: 10),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // 2. JOYSTICKS VIRTUAIS (quando ativados)
+                if (s.showVirtualJoysticks)
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 42),
+                      child: DualVirtualJoysticks(
+                        stickMode: s.stickMode,
+                        onChanged: ctrl.updateStickInput,
+                      ),
+                    ),
+                  ),
 
           // 3. BARRA SUPERIOR CLEAN + LINHA DE BATERIA AMARELA RTH (DJI FLY)
           Positioned(
@@ -933,6 +943,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                 ),
               ),
             ),
+              ],
+            ),
+          ),
         ],
       ),
     );
