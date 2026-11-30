@@ -25,12 +25,14 @@ class DroneController extends ChangeNotifier {
 
   StreamSubscription<DroneTelemetry>? _telemetrySub;
   StreamSubscription<Uint8List>? _videoSub;
+  StreamSubscription<L900LinkDiagnostics>? _diagSub;
   Timer? _controlLoopTimer;
   Timer? _rthCountdownTimer;
   Timer? _followMeTimer;
 
   Uint8List? _latestVideoFrame;
   ControlInput _rawStickInput = const ControlInput();
+  L900LinkDiagnostics _diagnostics = const L900LinkDiagnostics();
 
   // Contagem regressiva de 5 segundos para Auto-RTH
   int _autoRthCountdownSec = 0;
@@ -58,6 +60,7 @@ class DroneController extends ChangeNotifier {
   DroneTelemetry get telemetry => _telemetry;
   SmartBatteryRthSnapshot get batterySnapshot => _batterySnapshot;
   Uint8List? get latestVideoFrame => _latestVideoFrame;
+  L900LinkDiagnostics get diagnostics => _diagnostics;
   int get autoRthCountdownSec => _autoRthCountdownSec;
   bool get isAutoRthCountdownActive => _autoRthCountdownSec > 0;
   bool get visualFollowActive => _visualFollowActive;
@@ -94,12 +97,19 @@ class DroneController extends ChangeNotifier {
   Future<bool> connect() async {
     await _telemetrySub?.cancel();
     await _videoSub?.cancel();
+    await _diagSub?.cancel();
 
     _telemetrySub = _adapter.telemetryStream.listen(_onTelemetry);
     _videoSub = _adapter.videoFrameStream.listen((frame) {
       _latestVideoFrame = frame;
       notifyListeners();
     });
+    if (_adapter is L900UdpAdapter) {
+      _diagSub = (_adapter as L900UdpAdapter).diagnosticsStream.listen((d) {
+        _diagnostics = d;
+        notifyListeners();
+      });
+    }
 
     if (_adapter is SimulatorDroneAdapter) {
       (_adapter as SimulatorDroneAdapter)

@@ -45,6 +45,6 @@ void main() {
   testWidgets('SkyFlyApp renderiza HomeScreen com botão GO FLY', (tester) async {
     await tester.pumpWidget(const SkyFlyApp());
     expect(find.text('GO FLY'), findsOneWidget);
-    expect(find.text('SkyFly L900'), findsOneWidget);
+    expect(find.text('LYZRC L900 PRO'), findsOneWidget);
   });
 }

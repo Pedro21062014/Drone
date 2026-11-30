@@ -16,7 +16,11 @@ import '../widgets/virtual_joystick.dart';
 import 'album_screen.dart';
 import 'waypoints_map_screen.dart';
 
-/// Tela Principal de Voo & Câmera (HUD estilo DJI Fly) em modo paisagem.
+/// Tela Principal de Voo & Câmera (HUD) fiel às Páginas 4, 5 e 6 do PDF DJI Fly:
+/// - Sem caixas pesadas: elementos limpos com sombra sobre vídeo em tela cheia
+/// - Barra superior com gradiente + linha fina de bateria com trecho amarelo RTH + ponto [H]
+/// - Coluna direita com seletor de captura em colunas (Photo/Video/QuickShot), Zoom 1x/3x, AF e REC
+/// - Rodapé limpo com H / D / velocidade, arco de inclinação do gimbal, parâmetros de vídeo e botão PRO
 class FlightHudScreen extends StatefulWidget {
   const FlightHudScreen({super.key});
 
@@ -28,8 +32,15 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
   bool _showSettings = false;
   bool _showSmartModes = false;
   bool _showProPanel = false;
+  bool _showCaptureMenu = false;
   bool _useDownwardCam = false;
   CameraCaptureMode _captureMode = CameraCaptureMode.video;
+  String _videoResLabel = '1080P';
+  int _videoFps = 60;
+
+  static const _hudShadow = [
+    Shadow(blurRadius: 5, color: Colors.black87, offset: Offset(0, 1)),
+  ];
 
   @override
   void initState() {
@@ -52,28 +63,28 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
     super.dispose();
   }
 
-  String _flightStatusText(DroneTelemetry t) {
+  String _statusLabel(DroneTelemetry t) {
     switch (t.flightState) {
       case DroneFlightState.disconnected:
-        return 'Desconectado';
+        return 'Disconnected';
       case DroneFlightState.readyToFly:
-        return t.satellites >= 7 ? 'GPS OK • Pronto' : 'Sem GPS • Aguardando';
+        return t.satellites >= 7 ? 'Takeoff permitted' : 'No GPS • Ready';
       case DroneFlightState.takingOff:
-        return 'Decolando...';
+        return 'Taking off';
       case DroneFlightState.inFlight:
-        return 'Voando (GPS OK)';
+        return 'In flight';
       case DroneFlightState.rthActive:
-        return 'RTH Ativo';
+        return 'Returning Home';
       case DroneFlightState.landing:
-        return 'Pousando...';
+        return 'Landing';
       case DroneFlightState.orbitActive:
-        return 'Órbita 360° Ativa';
+        return 'POI Orbit';
       case DroneFlightState.followMeActive:
-        return 'Follow Me Ativo';
+        return 'ActiveTrack / Follow';
       case DroneFlightState.waypointsActive:
-        return 'Missão Waypoints';
+        return 'Waypoints';
       case DroneFlightState.emergencyStopped:
-        return 'Parada de Emergência';
+        return 'Emergency Stop';
     }
   }
 
@@ -88,19 +99,17 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
     final altVal = isImperial ? t.altitudeMeters * 3.28084 : t.altitudeMeters;
     final distVal =
         isImperial ? t.distanceToHomeMeters * 3.28084 : t.distanceToHomeMeters;
-    final hSpeedVal =
-        isImperial ? t.horizontalSpeedMs * 2.23694 : t.horizontalSpeedMs;
-    final vSpeedVal =
-        isImperial ? t.verticalSpeedMs * 2.23694 : t.verticalSpeedMs;
-    final unitLen = isImperial ? 'ft' : 'm';
-    final unitSpd = isImperial ? 'mph' : 'm/s';
+    final hSpd = isImperial ? t.horizontalSpeedMs * 2.23694 : t.horizontalSpeedMs;
+    final vSpd = isImperial ? t.verticalSpeedMs * 2.23694 : t.verticalSpeedMs;
+    final uLen = isImperial ? 'ft' : 'm';
+    final uSpd = isImperial ? 'mph' : 'm/s';
 
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // 1. FUNDO EM TELA CHEIA: Feed de Vídeo (Real UDP ou Simulador)
+          // 1. FEED DE VÍDEO EM TELA CHEIA
           DroneCameraFeed(
             telemetry: t,
             settings: s,
@@ -109,12 +118,48 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             visualFollowActive: ctrl.visualFollowActive,
           ),
 
-          // 2. JOYSTICKS VIRTUAIS (sobre o vídeo, abaixo dos botões)
+          // Gradientes sutis de topo e rodapé (exatamente como DJI Fly)
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 76,
+            child: IgnorePointer(
+              child: Container(
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Color(0xB8000000), Colors.transparent],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            height: 74,
+            child: IgnorePointer(
+              child: Container(
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.bottomCenter,
+                    end: Alignment.topCenter,
+                    colors: [Color(0xC4000000), Colors.transparent],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // 2. JOYSTICKS VIRTUAIS (quando ativados)
           if (s.showVirtualJoysticks)
             Align(
               alignment: Alignment.bottomCenter,
               child: Padding(
-                padding: const EdgeInsets.only(bottom: 46),
+                padding: const EdgeInsets.only(bottom: 42),
                 child: DualVirtualJoysticks(
                   stickMode: s.stickMode,
                   onChanged: ctrl.updateStickInput,
@@ -122,109 +167,127 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               ),
             ),
 
-          // 3. BARRA SUPERIOR (Status, Bateria c/ barrinha amarela RTH, Satélites, Wi-Fi, ...)
+          // 3. BARRA SUPERIOR CLEAN + LINHA DE BATERIA AMARELA RTH (DJI FLY)
           Positioned(
-            top: 8,
-            left: 14,
-            right: 14,
-            child: Row(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                // Voltar + Modo & Status
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: DjiTheme.hudGlass,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: DjiTheme.borderSubtle),
-                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
                   child: Row(
-                    mainAxisSize: MainAxisSize.min,
                     children: [
+                      // Voltar (<)
                       GestureDetector(
                         onTap: () {
                           ctrl.disconnect();
                           Navigator.pop(context);
                         },
-                        child: const Icon(Icons.arrow_back_ios_new,
-                            size: 16, color: Colors.white),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(Icons.chevron_left,
+                              color: Colors.white, size: 24),
+                        ),
                       ),
-                      const SizedBox(width: 8),
-                      Text(
-                        s.speedLabel,
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 12),
+                      const SizedBox(width: 6),
+                      // Modo de Voo (N Mode | In flight)
+                      GestureDetector(
+                        onTap: () {
+                          final next = switch (s.speedProfile) {
+                            SpeedProfile.cine => SpeedProfile.normal,
+                            SpeedProfile.normal => SpeedProfile.sport,
+                            SpeedProfile.sport => SpeedProfile.cine,
+                          };
+                          ctrl.updateSettings(s.copyWith(speedProfile: next));
+                        },
+                        child: Text(
+                          s.speedLabel,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            shadows: _hudShadow,
+                          ),
+                        ),
                       ),
-                      const Text('  |  ',
-                          style: TextStyle(color: Colors.white38)),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 10),
+                        child: Text('|',
+                            style: TextStyle(color: Colors.white38, fontSize: 13)),
+                      ),
                       Text(
-                        _flightStatusText(t),
+                        _statusLabel(t),
                         style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
                           color: t.flightState == DroneFlightState.rthActive
                               ? DjiTheme.djiYellow
                               : Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          shadows: _hudShadow,
+                        ),
+                      ),
+
+                      const Spacer(),
+
+                      // Bateria (83) 36'52"
+                      SmartBatteryPill(snapshot: battSnap),
+
+                      const SizedBox(width: 14),
+
+                      // Barras de sinal RC / Wi-Fi 5G
+                      _SignalBars(percent: t.wifiSignalPercent),
+                      const SizedBox(width: 4),
+                      const Text(
+                        'RC',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          shadows: _hudShadow,
+                        ),
+                      ),
+
+                      const SizedBox(width: 12),
+
+                      // Satélites GPS
+                      Icon(
+                        Icons.satellite_alt,
+                        size: 15,
+                        color: t.satellites >= 7 ? Colors.white : DjiTheme.djiRed,
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        '${t.satellites}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          shadows: _hudShadow,
+                        ),
+                      ),
+
+                      const SizedBox(width: 14),
+
+                      // Botão Configurações (...)
+                      GestureDetector(
+                        onTap: () =>
+                            setState(() => _showSettings = !_showSettings),
+                        child: const Padding(
+                          padding: EdgeInsets.all(4),
+                          child: Icon(Icons.more_horiz,
+                              color: Colors.white, size: 22),
                         ),
                       ),
                     ],
                   ),
                 ),
 
-                const Spacer(),
-
-                // Barra de Bateria Inteligente (estilo DJI com marcação amarela RTH)
-                SmartBatteryPill(snapshot: battSnap),
-
-                const SizedBox(width: 8),
-
-                // Sinal Wi-Fi 5G + Satélites GPS
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: DjiTheme.hudGlass,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: DjiTheme.borderSubtle),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.wifi, size: 15, color: Colors.white),
-                      const SizedBox(width: 3),
-                      Text('${t.wifiSignalPercent}%',
-                          style: const TextStyle(fontSize: 11)),
-                      const SizedBox(width: 10),
-                      Icon(
-                        Icons.satellite_alt,
-                        size: 15,
-                        color: t.satellites >= 7
-                            ? Colors.white
-                            : DjiTheme.djiRed,
-                      ),
-                      const SizedBox(width: 3),
-                      Text('${t.satellites}',
-                          style: const TextStyle(
-                              fontSize: 11, fontWeight: FontWeight.bold)),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(width: 8),
-
-                // Botão Configurações (...)
-                GestureDetector(
-                  onTap: () => setState(() => _showSettings = !_showSettings),
-                  child: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: DjiTheme.hudGlass,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: DjiTheme.borderSubtle),
-                    ),
-                    child: const Icon(Icons.more_horiz,
-                        size: 18, color: Colors.white),
-                  ),
+                // BARRINHA AMARELA DE BATERIA RTH ESTILO DJI FLY
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: DjiTopBatteryBar(snapshot: battSnap),
                 ),
               ],
             ),
@@ -233,49 +296,41 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
           // 4. ALERTA AMARELO (No limite de alcance)
           if (battSnap.alertLevel == SmartBatteryAlertLevel.yellowWarning)
             Positioned(
-              top: 56,
+              top: 52,
               left: 0,
               right: 0,
               child: Center(
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
                   decoration: BoxDecoration(
                     color: DjiTheme.djiYellow.withValues(alpha: 0.92),
-                    borderRadius: BorderRadius.circular(16),
+                    borderRadius: BorderRadius.circular(4),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.warning_amber_rounded,
-                          color: Colors.black, size: 18),
-                      const SizedBox(width: 6),
-                      Text(
-                        battSnap.statusMessage,
-                        style: const TextStyle(
-                          color: Colors.black,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
+                  child: Text(
+                    battSnap.statusMessage,
+                    style: const TextStyle(
+                      color: Colors.black,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
             ),
 
-          // 5. LATERAL ESQUERDA (Waypoints, Decolagem/Pouso/RTH, Modos Inteligentes, Emergência, Minimapa)
+          // 5. LATERAL ESQUERDA CLEAN (Waypoints, Takeoff/Land, RTH H, FocusTrack, Joysticks toggle, Minimapa)
           Positioned(
             left: 14,
-            top: 62,
-            bottom: 46,
+            top: 66,
+            bottom: 12,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Column(
                   children: [
-                    _HudSideButton(
+                    _DjiLeftIcon(
                       icon: Icons.route,
                       tooltip: 'Waypoints',
                       onTap: () => Navigator.push(
@@ -284,15 +339,13 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                             builder: (_) => const WaypointsMapScreen()),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    _HudSideButton(
+                    const SizedBox(height: 10),
+                    _DjiLeftIcon(
                       icon: t.isMotorsArmed
                           ? Icons.flight_land
                           : Icons.flight_takeoff,
-                      color: t.isMotorsArmed
-                          ? DjiTheme.djiYellow
-                          : DjiTheme.djiGreen,
-                      tooltip: t.isMotorsArmed ? 'Pousar' : 'Decolar',
+                      color: t.isMotorsArmed ? DjiTheme.djiYellow : Colors.white,
+                      tooltip: t.isMotorsArmed ? 'Pouso Automático' : 'Decolar',
                       onTap: () {
                         if (t.isMotorsArmed) {
                           ctrl.land();
@@ -310,9 +363,8 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         }
                       },
                     ),
-                    const SizedBox(height: 8),
-                    _HudSideButton(
-                      icon: Icons.home_outlined,
+                    const SizedBox(height: 10),
+                    _DjiLeftIcon(
                       label: 'H',
                       color: t.flightState == DroneFlightState.rthActive
                           ? DjiTheme.djiYellow
@@ -326,131 +378,171 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                         }
                       },
                     ),
-                    const SizedBox(height: 8),
-                    _HudSideButton(
-                      icon: Icons.auto_awesome,
-                      tooltip: 'Modos Inteligentes',
+                    const SizedBox(height: 10),
+                    _DjiLeftIcon(
+                      icon: Icons.center_focus_strong,
+                      color: _showSmartModes ? DjiTheme.djiGreen : Colors.white,
+                      tooltip: 'FocusTrack / Modos Inteligentes',
                       onTap: () =>
                           setState(() => _showSmartModes = !_showSmartModes),
                     ),
-                    const SizedBox(height: 8),
-                    _HudSideButton(
-                      icon: Icons.power_settings_new,
-                      color: DjiTheme.djiRed,
-                      tooltip: 'Parada de Emergência',
-                      onTap: () async {
-                        final ok = await showEmergencyStopConfirmation(context);
-                        if (ok) ctrl.emergencyStop();
-                      },
+                    const SizedBox(height: 10),
+                    _DjiLeftIcon(
+                      icon: Icons.gamepad_outlined,
+                      color: s.showVirtualJoysticks
+                          ? DjiTheme.primaryBlue
+                          : Colors.white54,
+                      tooltip: 'Mostrar/Ocultar Joysticks Virtuais',
+                      onTap: () => ctrl.updateSettings(
+                        s.copyWith(
+                            showVirtualJoysticks: !s.showVirtualJoysticks),
+                      ),
                     ),
                   ],
                 ),
-                // Minimapa / Radar de Atitude
-                MinimapRadarWidget(
-                  telemetry: t,
-                  onExpandMap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                        builder: (_) => const WaypointsMapScreen()),
-                  ),
+
+                // Minimapa / Radar + Telemetria ao lado (exatamente como Pág. 4)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    MinimapRadarWidget(
+                      telemetry: t,
+                      onExpandMap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                            builder: (_) => const WaypointsMapScreen()),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '${hSpd.toStringAsFixed(1)}$uSpd    ${vSpd.toStringAsFixed(1)}$uSpd',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11,
+                            shadows: _hudShadow,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'H ${altVal.toStringAsFixed(1)}$uLen   D ${distVal.toStringAsFixed(1)}$uLen',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            shadows: _hudShadow,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
 
-          // 6. COLUNA DIREITA (Trocar Câmera, Modo Captura, Zoom, Disparador/REC, Álbum)
+          // 6. COLUNA DIREITA DE CAPTURA (Idêntica à Página 4 e 6 do PDF DJI Fly)
           Positioned(
-            right: 14,
-            top: 66,
-            bottom: 48,
+            right: 16,
+            top: 64,
+            bottom: 52,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                _HudSideButton(
-                  icon: Icons.cameraswitch_outlined,
-                  color: _useDownwardCam ? DjiTheme.primaryBlue : Colors.white,
-                  tooltip: 'Alternar Câmera Frontal/Inferior',
-                  onTap: () {
-                    setState(() => _useDownwardCam = !_useDownwardCam);
-                    ctrl.switchCamera(_useDownwardCam);
-                  },
-                ),
-                const SizedBox(height: 8),
+                // Botão Modo de Captura (abre menu em colunas)
                 GestureDetector(
-                  onTap: () {
-                    setState(() {
-                      _captureMode = _captureMode == CameraCaptureMode.photo
-                          ? CameraCaptureMode.video
-                          : CameraCaptureMode.photo;
-                    });
-                  },
+                  onTap: () =>
+                      setState(() => _showCaptureMenu = !_showCaptureMenu),
                   child: Container(
-                    padding: const EdgeInsets.all(8),
+                    width: 34,
+                    height: 34,
                     decoration: BoxDecoration(
-                      color: DjiTheme.hudGlass,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: DjiTheme.borderSubtle),
+                      color: _showCaptureMenu
+                          ? Colors.white24
+                          : Colors.black38,
+                      borderRadius: BorderRadius.circular(8),
                     ),
                     child: Icon(
                       _captureMode == CameraCaptureMode.photo
-                          ? Icons.camera_alt
-                          : Icons.videocam,
+                          ? Icons.photo_camera_outlined
+                          : Icons.videocam_outlined,
                       color: Colors.white,
-                      size: 18,
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                // Zoom digital 1x / 2x / 3x
-                GestureDetector(
-                  onTap: () {
-                    final nextZoom = s.digitalZoom >= 3.0
-                        ? 1.0
-                        : (s.digitalZoom + 1.0);
-                    ctrl.updateSettings(s.copyWith(digitalZoom: nextZoom));
-                  },
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      color: DjiTheme.hudGlass,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: DjiTheme.borderSubtle),
-                    ),
-                    alignment: Alignment.center,
-                    child: Text(
-                      '${s.digitalZoom.round()}x',
-                      style: const TextStyle(
-                          fontSize: 11, fontWeight: FontWeight.bold),
+                      size: 19,
                     ),
                   ),
                 ),
                 const SizedBox(height: 10),
-                // Disparador Foto / REC
+
+                // Zoom vertical (3 / 1x amarelo) + AF
+                GestureDetector(
+                  onTap: () {
+                    final next = s.digitalZoom >= 3.0 ? 1.0 : s.digitalZoom + 1;
+                    ctrl.updateSettings(s.copyWith(digitalZoom: next));
+                  },
+                  child: Column(
+                    children: [
+                      const Text(
+                        '3',
+                        style: TextStyle(
+                          color: Colors.white54,
+                          fontSize: 11,
+                          shadows: _hudShadow,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${s.digitalZoom.round()}x',
+                        style: const TextStyle(
+                          color: DjiTheme.djiYellow,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          shadows: _hudShadow,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                GestureDetector(
+                  onTap: () {
+                    setState(() => _useDownwardCam = !_useDownwardCam);
+                    ctrl.switchCamera(_useDownwardCam);
+                  },
+                  child: Text(
+                    _useDownwardCam ? 'BOT' : 'AF',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      shadows: _hudShadow,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+
+                // Disparador Grande Circular DJI Fly
                 GestureDetector(
                   onTap: () {
                     if (_captureMode == CameraCaptureMode.photo) {
                       ctrl.capturePhoto();
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          duration: Duration(seconds: 1),
-                          content: Text('Foto capturada e salva no Álbum!'),
-                        ),
-                      );
                     } else {
                       ctrl.toggleRecording();
                     }
                   },
                   child: Container(
-                    width: 50,
-                    height: 50,
+                    width: 54,
+                    height: 54,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      border: Border.all(color: Colors.white, width: 3),
-                      color: Colors.black38,
+                      border: Border.all(color: Colors.white, width: 2.5),
+                      color: Colors.black26,
                     ),
                     padding: const EdgeInsets.all(5),
-                    child: Container(
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
                       decoration: BoxDecoration(
                         color: _captureMode == CameraCaptureMode.photo
                             ? Colors.white
@@ -461,159 +553,193 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-                _HudSideButton(
-                  icon: Icons.play_arrow,
-                  tooltip: 'Álbum',
+                const SizedBox(height: 12),
+
+                // Botão Reprodução / Álbum (▶)
+                GestureDetector(
                   onTap: () => Navigator.push(
                     context,
                     MaterialPageRoute(builder: (_) => const AlbumScreen()),
                   ),
+                  child: Container(
+                    width: 30,
+                    height: 26,
+                    decoration: BoxDecoration(
+                      color: Colors.black38,
+                      borderRadius: BorderRadius.circular(5),
+                      border: Border.all(color: Colors.white70, width: 1.3),
+                    ),
+                    child: const Icon(Icons.play_arrow,
+                        color: Colors.white, size: 17),
+                  ),
                 ),
               ],
             ),
           ),
 
-          // 7. BOTÃO CENTRAL "STOP" durante Órbita / Follow Me / Waypoints
-          if (t.flightState == DroneFlightState.orbitActive ||
-              t.flightState == DroneFlightState.followMeActive ||
-              t.flightState == DroneFlightState.waypointsActive)
+          // 7. MENU EXPANDIDO DE VÍDEO/FOTO EM COLUNAS (Página 6 do PDF)
+          if (_showCaptureMenu)
             Positioned(
-              bottom: 58,
-              left: 0,
-              right: 0,
-              child: Center(
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: DjiTheme.djiRed,
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 20, vertical: 10),
-                  ),
-                  onPressed: () {
-                    ctrl.stopOrbit();
-                    ctrl.stopFollowMe();
-                    ctrl.pauseWaypointsMission();
-                  },
-                  icon: const Icon(Icons.stop, color: Colors.white),
-                  label: const Text('STOP',
-                      style: TextStyle(
-                          color: Colors.white, fontWeight: FontWeight.bold)),
+              right: 76,
+              top: 76,
+              bottom: 64,
+              child: Container(
+                width: 245,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: const Color(0xD912151C),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: Colors.white12),
+                ),
+                child: Row(
+                  children: [
+                    // Coluna FPS
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [24, 30, 60].map((fps) {
+                          final active = _videoFps == fps;
+                          return GestureDetector(
+                            onTap: () => setState(() => _videoFps = fps),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              child: Text(
+                                '${fps}fps',
+                                style: TextStyle(
+                                  color: active
+                                      ? DjiTheme.djiYellow
+                                      : Colors.white54,
+                                  fontSize: 12,
+                                  fontWeight: active
+                                      ? FontWeight.bold
+                                      : FontWeight.normal,
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    const VerticalDivider(color: Colors.white12, width: 1),
+                    // Coluna Resolução
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: ['4K', '2.7K', '1080P'].map((res) {
+                          final active = _videoResLabel == res;
+                          return GestureDetector(
+                            onTap: () => setState(() => _videoResLabel = res),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              child: Text(
+                                res,
+                                style: TextStyle(
+                                  color: active
+                                      ? DjiTheme.djiYellow
+                                      : Colors.white54,
+                                  fontSize: 12,
+                                  fontWeight: active
+                                      ? FontWeight.bold
+                                      : FontWeight.normal,
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    const VerticalDivider(color: Colors.white12, width: 1),
+                    // Coluna Categorias
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          _CaptureCatBtn(
+                            icon: Icons.photo_camera,
+                            label: 'Photo',
+                            active: _captureMode == CameraCaptureMode.photo,
+                            onTap: () => setState(() {
+                              _captureMode = CameraCaptureMode.photo;
+                              _showCaptureMenu = false;
+                            }),
+                          ),
+                          const SizedBox(height: 12),
+                          _CaptureCatBtn(
+                            icon: Icons.videocam,
+                            label: 'Video',
+                            active: _captureMode == CameraCaptureMode.video,
+                            onTap: () => setState(() {
+                              _captureMode = CameraCaptureMode.video;
+                              _showCaptureMenu = false;
+                            }),
+                          ),
+                          const SizedBox(height: 12),
+                          _CaptureCatBtn(
+                            icon: Icons.auto_awesome,
+                            label: 'Quick',
+                            active: false,
+                            onTap: () => setState(() {
+                              _showCaptureMenu = false;
+                              _showSmartModes = true;
+                            }),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
 
-          // 8. RODAPÉ (Telemetria H, D, Velocidade, GPS + Inclinação Gimbal + PRO)
+          // 8. RODAPÉ DIREITO CLEAN: PARÂMETROS DE CÂMERA + BOTÃO PRO (Pág. 4)
           Positioned(
-            left: 14,
             right: 14,
-            bottom: 8,
+            bottom: 10,
             child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                // Telemetria H, D, Velocidade, GPS
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: DjiTheme.hudGlass,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: DjiTheme.borderSubtle),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        'H ${altVal.toStringAsFixed(1)}$unitLen   D ${distVal.toStringAsFixed(1)}$unitLen',
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 12),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '$_videoResLabel $_videoFps   SD 08:49',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        shadows: _hudShadow,
                       ),
-                      const SizedBox(width: 12),
-                      Text(
-                        'HS ${hSpeedVal.toStringAsFixed(1)}$unitSpd  VS ${vSpeedVal.toStringAsFixed(1)}$unitSpd',
-                        style: const TextStyle(
-                            color: DjiTheme.textSecondary, fontSize: 11),
+                    ),
+                    Text(
+                      'WB ${s.whiteBalanceKelvin}K   S ${s.shutterSpeed}   ISO ${s.iso}   EV ${s.evCompensation.toStringAsFixed(1)}',
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 10,
+                        shadows: _hudShadow,
                       ),
-                      const SizedBox(width: 12),
-                      Text(
-                        '${t.latitude.toStringAsFixed(5)}, ${t.longitude.toStringAsFixed(5)}',
-                        style: const TextStyle(
-                            color: DjiTheme.textSecondary, fontSize: 10),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-
-                const Spacer(),
-
-                // Controle rápido de inclinação do Gimbal
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: DjiTheme.hudGlass,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.video_camera_back,
-                          size: 14, color: Colors.white70),
-                      SizedBox(
-                        width: 80,
-                        height: 24,
-                        child: Slider(
-                          value: t.gimbalTiltDeg,
-                          min: -90,
-                          max: 0,
-                          onChanged: ctrl.setGimbalTilt,
-                        ),
-                      ),
-                      Text('${t.gimbalTiltDeg.round()}°',
-                          style: const TextStyle(fontSize: 10)),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(width: 8),
-
-                // Parâmetros de Vídeo + Botão AUTO/PRO
+                const SizedBox(width: 10),
                 GestureDetector(
                   onTap: () => setState(() => _showProPanel = !_showProPanel),
                   child: Container(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
                     decoration: BoxDecoration(
-                      color: DjiTheme.hudGlass,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: _showProPanel
-                            ? DjiTheme.primaryBlue
-                            : DjiTheme.borderSubtle,
-                      ),
+                      color: _showProPanel ? Colors.white : Colors.black45,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.white70, width: 1.1),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          '${s.hdVideoDefinition ? "1080P 60" : "720P 30"}  |  ISO ${s.iso}  |  EV ${s.evCompensation.toStringAsFixed(1)}',
-                          style: const TextStyle(fontSize: 11),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: _showProPanel
-                                ? DjiTheme.primaryBlue
-                                : Colors.white24,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            _showProPanel ? 'PRO' : 'AUTO',
-                            style: const TextStyle(
-                                fontSize: 10, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ],
+                    child: Text(
+                      _showProPanel ? 'PRO' : 'AUTO',
+                      style: TextStyle(
+                        color: _showProPanel ? Colors.black : Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                   ),
                 ),
@@ -621,31 +747,59 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             ),
           ),
 
-          // 9. PAINEL FLUTUANTE DE EXPOSIÇÃO MANUAL (PRO)
+          // 9. PAINEL FLUTUANTE DE EXPOSIÇÃO MANUAL PRO (Página 5 do PDF)
           if (_showProPanel)
             Positioned(
-              right: 68,
-              bottom: 46,
+              right: 76,
+              bottom: 52,
               child: Container(
-                width: 240,
-                padding: const EdgeInsets.all(10),
+                width: 248,
+                padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: DjiTheme.hudGlassStrong,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.white24),
+                  color: const Color(0xE014171F),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.white12),
                 ),
                 child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    const Text('ISO',
+                        style: TextStyle(color: Colors.white54, fontSize: 10)),
+                    const SizedBox(height: 4),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [100, 200, 400, 800, 1600].map((v) {
+                        final sel = s.iso == v;
+                        return GestureDetector(
+                          onTap: () => ctrl.updateSettings(s.copyWith(iso: v)),
+                          child: Text(
+                            '$v',
+                            style: TextStyle(
+                              color: sel ? DjiTheme.djiYellow : Colors.white70,
+                              fontSize: 12,
+                              fontWeight:
+                                  sel ? FontWeight.bold : FontWeight.normal,
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 10),
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text('Exposição Manual (PRO)',
-                            style: TextStyle(
-                                fontSize: 11, fontWeight: FontWeight.bold)),
-                        Text('EV ${s.evCompensation.toStringAsFixed(1)}',
-                            style: const TextStyle(
-                                color: DjiTheme.djiYellow, fontSize: 11)),
+                        const Text('M.M (EV)',
+                            style:
+                                TextStyle(color: Colors.white54, fontSize: 10)),
+                        Text(
+                          s.evCompensation.toStringAsFixed(1),
+                          style: const TextStyle(
+                            color: DjiTheme.djiYellow,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
                       ],
                     ),
                     Slider(
@@ -661,11 +815,45 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               ),
             ),
 
-          // 10. PAINEL DE MODOS INTELIGENTES
+          // 10. BOTÃO CENTRAL "STOP" durante Órbita / Follow Me / Waypoints
+          if (t.flightState == DroneFlightState.orbitActive ||
+              t.flightState == DroneFlightState.followMeActive ||
+              t.flightState == DroneFlightState.waypointsActive)
+            Positioned(
+              bottom: 58,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: GestureDetector(
+                  onTap: () {
+                    ctrl.stopOrbit();
+                    ctrl.stopFollowMe();
+                    ctrl.pauseWaypointsMission();
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 22, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: DjiTheme.djiRed,
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: const Text(
+                      'Stop',
+                      style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+          // 11. PAINEL DE MODOS INTELIGENTES
           if (_showSmartModes)
             Positioned(
-              left: 64,
-              top: 62,
+              left: 60,
+              top: 66,
               child: SmartModesPanel(
                 controller: ctrl,
                 onOpenWaypoints: () => Navigator.push(
@@ -677,14 +865,14 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               ),
             ),
 
-          // 11. PAINEL LATERAL DE CONFIGURAÇÕES (5 ABAS)
+          // 12. PAINEL LATERAL DE CONFIGURAÇÕES (5 ABAS DJI FLY)
           if (_showSettings)
             SettingsDrawer(
               controller: ctrl,
               onClose: () => setState(() => _showSettings = false),
             ),
 
-          // 12. MODAL DE CONTAGEM REGRESSIVA DE 5 SEGUNDOS PARA AUTO-RTH CRÍTICO
+          // 13. MODAL DE CONTAGEM REGRESSIVA 5s AUTO-RTH CRÍTICO
           if (ctrl.isAutoRthCountdownActive)
             Container(
               color: Colors.black54,
@@ -693,27 +881,27 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                   width: 340,
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
-                    color: DjiTheme.surfaceDark,
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: DjiTheme.djiRed, width: 2),
+                    color: const Color(0xF0151820),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: DjiTheme.djiRed, width: 1.8),
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       const Icon(Icons.battery_alert,
-                          color: DjiTheme.djiRed, size: 42),
+                          color: DjiTheme.djiRed, size: 38),
                       const SizedBox(height: 8),
                       const Text(
                         'AUTO-RTH POR BATERIA CRÍTICA',
                         style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 15),
+                            fontWeight: FontWeight.bold, fontSize: 14),
                       ),
                       const SizedBox(height: 6),
                       Text(
                         'Retornando ao Ponto Home em ${ctrl.autoRthCountdownSec}s...',
                         style: const TextStyle(
                             color: DjiTheme.djiYellow,
-                            fontSize: 16,
+                            fontSize: 15,
                             fontWeight: FontWeight.bold),
                       ),
                       const SizedBox(height: 14),
@@ -722,7 +910,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                           Expanded(
                             child: OutlinedButton(
                               onPressed: ctrl.cancelAutoRthCountdown,
-                              child: const Text('Cancelar (Assumir)'),
+                              child: const Text('Cancelar'),
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -751,15 +939,15 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
   }
 }
 
-class _HudSideButton extends StatelessWidget {
-  final IconData icon;
+class _DjiLeftIcon extends StatelessWidget {
+  final IconData? icon;
   final String? label;
   final Color color;
   final String tooltip;
   final VoidCallback onTap;
 
-  const _HudSideButton({
-    required this.icon,
+  const _DjiLeftIcon({
+    this.icon,
     this.label,
     this.color = Colors.white,
     required this.tooltip,
@@ -773,20 +961,82 @@ class _HudSideButton extends StatelessWidget {
       child: GestureDetector(
         onTap: onTap,
         child: Container(
-          width: 38,
-          height: 38,
-          decoration: BoxDecoration(
-            color: DjiTheme.hudGlass,
+          width: 34,
+          height: 34,
+          decoration: const BoxDecoration(
+            color: Color(0x66000000),
             shape: BoxShape.circle,
-            border: Border.all(color: DjiTheme.borderSubtle),
           ),
           alignment: Alignment.center,
           child: label != null
-              ? Text(label!,
+              ? Text(
+                  label!,
                   style: TextStyle(
-                      color: color, fontWeight: FontWeight.bold, fontSize: 14))
-              : Icon(icon, color: color, size: 19),
+                    color: color,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                  ),
+                )
+              : Icon(icon, color: color, size: 18),
         ),
+      ),
+    );
+  }
+}
+
+class _SignalBars extends StatelessWidget {
+  final int percent;
+  const _SignalBars({required this.percent});
+
+  @override
+  Widget build(BuildContext context) {
+    final activeBars = (percent / 20).ceil().clamp(1, 5);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: List.generate(5, (i) {
+        final on = i < activeBars;
+        return Container(
+          width: 2.5,
+          height: 5.0 + (i * 2.2),
+          margin: const EdgeInsets.only(right: 1.5),
+          color: on ? Colors.white : Colors.white24,
+        );
+      }),
+    );
+  }
+}
+
+class _CaptureCatBtn extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _CaptureCatBtn({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Column(
+        children: [
+          Icon(icon,
+              color: active ? DjiTheme.djiYellow : Colors.white70, size: 18),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            style: TextStyle(
+              color: active ? DjiTheme.djiYellow : Colors.white70,
+              fontSize: 10,
+            ),
+          ),
+        ],
       ),
     );
   }

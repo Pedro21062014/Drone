@@ -6,8 +6,9 @@ import '../../core/protocol/l900_protocol_config.dart';
 import '../../core/theme/dji_theme.dart';
 import 'calibration_dialog.dart';
 
-/// Painel lateral de configurações em 5 abas fixas no topo (estilo DJI Fly):
-/// Safety | Control | Camera | Transmission | About
+/// Menu lateral de Configurações idêntico às Páginas 8–11 do PDF DJI Fly:
+/// Fundo preto translúcido, 5 abas no topo (Safety | Control | Camera | Transmission | About)
+/// e controles segmentados retangulares (ativo = fundo branco + texto preto).
 class SettingsDrawer extends StatefulWidget {
   final DroneController controller;
   final VoidCallback onClose;
@@ -25,6 +26,24 @@ class SettingsDrawer extends StatefulWidget {
 class _SettingsDrawerState extends State<SettingsDrawer> {
   int _tabIndex = 0;
   final _tabs = const ['Safety', 'Control', 'Camera', 'Transmission', 'About'];
+  late final TextEditingController _ipCtrl;
+  late final TextEditingController _portCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ipCtrl = TextEditingController(text: L900ProtocolConfig.droneIp);
+    _portCtrl = TextEditingController(
+      text: L900ProtocolConfig.controlUdpPort.toString(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _ipCtrl.dispose();
+    _portCtrl.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -36,15 +55,12 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
         child: Container(
           width: MediaQuery.of(context).size.width * 0.56,
           height: double.infinity,
-          decoration: const BoxDecoration(
-            color: DjiTheme.hudGlassStrong,
-            border: Border(left: BorderSide(color: Colors.white24)),
-          ),
+          color: const Color(0xEB0E1015),
           child: Column(
             children: [
-              // Barra de 5 abas fixas no topo
+              // 5 abas fixas no topo com sublinhado branco (exatamente como pág. 8)
               Container(
-                height: 46,
+                height: 44,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 decoration: const BoxDecoration(
                   border: Border(bottom: BorderSide(color: Colors.white12)),
@@ -61,21 +77,19 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                             decoration: BoxDecoration(
                               border: Border(
                                 bottom: BorderSide(
-                                  color: active
-                                      ? DjiTheme.primaryBlue
-                                      : Colors.transparent,
-                                  width: 2.5,
+                                  color:
+                                      active ? Colors.white : Colors.transparent,
+                                  width: 2,
                                 ),
                               ),
                             ),
                             child: Text(
                               _tabs[i],
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: active
-                                    ? Colors.white
-                                    : DjiTheme.textSecondary,
+                                color: active ? Colors.white : Colors.white54,
                                 fontWeight: active
-                                    ? FontWeight.bold
+                                    ? FontWeight.w700
                                     : FontWeight.normal,
                                 fontSize: 12,
                               ),
@@ -85,7 +99,8 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                       );
                     }),
                     IconButton(
-                      icon: const Icon(Icons.close, color: Colors.white70, size: 20),
+                      icon: const Icon(Icons.close,
+                          color: Colors.white70, size: 19),
                       onPressed: widget.onClose,
                     ),
                   ],
@@ -123,58 +138,59 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const _SectionTitle('Assistência & Obstáculos'),
-        SegmentedButton<ObstacleAction>(
-          segments: const [
-            ButtonSegment(value: ObstacleAction.bypass, label: Text('Bypass')),
-            ButtonSegment(value: ObstacleAction.brake, label: Text('Brake')),
-            ButtonSegment(value: ObstacleAction.off, label: Text('Off')),
+        const _DjiGroupHeader('Flight Assistance'),
+        _DjiSegmentRow<ObstacleAction>(
+          label: 'Obstacle Avoidance Action',
+          selected: s.obstacleAction,
+          options: const [
+            (ObstacleAction.bypass, 'Bypass'),
+            (ObstacleAction.brake, 'Brake'),
+            (ObstacleAction.off, 'Off'),
           ],
-          selected: {s.obstacleAction},
-          onSelectionChanged: (v) => widget.controller
-              .updateSettings(s.copyWith(obstacleAction: v.first)),
+          onSelected: (v) =>
+              widget.controller.updateSettings(s.copyWith(obstacleAction: v)),
         ),
-        const SizedBox(height: 12),
-        const _SectionTitle('Retorno Automático (Auto-RTH Preditivo)'),
-        _SliderRow(
-          label: 'Altitude padrão de RTH',
-          valueLabel: '${s.autoRthAltitudeMeters.round()} m',
+        const SizedBox(height: 14),
+        const _DjiGroupHeader('Flight Protection & Auto-RTH'),
+        _DjiSlider(
+          label: 'Auto RTH Altitude',
+          valueText: '${s.autoRthAltitudeMeters.round()} m',
           value: s.autoRthAltitudeMeters,
           min: 15,
           max: 120,
           onChanged: (v) => widget.controller
               .updateSettings(s.copyWith(autoRthAltitudeMeters: v)),
         ),
-        _SliderRow(
-          label: 'Velocidade de Retorno RTH',
-          valueLabel: '${s.rthReturnSpeedMs.toStringAsFixed(1)} m/s',
+        _DjiSlider(
+          label: 'RTH Return Speed',
+          valueText: '${s.rthReturnSpeedMs.toStringAsFixed(1)} m/s',
           value: s.rthReturnSpeedMs,
           min: 4,
           max: 10,
           onChanged: (v) =>
               widget.controller.updateSettings(s.copyWith(rthReturnSpeedMs: v)),
         ),
-        _SliderRow(
-          label: 'Margem de Segurança Bateria RTH',
-          valueLabel: '+${s.rthSafetyMarginPercent.round()}%',
+        _DjiSlider(
+          label: 'Auto-RTH Battery Safety Margin',
+          valueText: '+${s.rthSafetyMarginPercent.round()}%',
           value: s.rthSafetyMarginPercent,
           min: 5,
           max: 30,
           onChanged: (v) => widget.controller
               .updateSettings(s.copyWith(rthSafetyMarginPercent: v)),
         ),
-        _SliderRow(
-          label: 'Altitude Máxima',
-          valueLabel: '${s.maxAltitudeMeters.round()} m',
+        _DjiSlider(
+          label: 'Max Altitude',
+          valueText: '${s.maxAltitudeMeters.round()} m',
           value: s.maxAltitudeMeters,
           min: 30,
           max: 500,
           onChanged: (v) => widget.controller
               .updateSettings(s.copyWith(maxAltitudeMeters: v)),
         ),
-        _SliderRow(
-          label: 'Distância Máxima',
-          valueLabel: '${s.maxDistanceMeters.round()} m',
+        _DjiSlider(
+          label: 'Max Distance',
+          valueText: '${s.maxDistanceMeters.round()} m',
           value: s.maxDistanceMeters,
           min: 50,
           max: 1500,
@@ -183,56 +199,70 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Trava de decolagem sem GPS (>= 7 satélites)',
-              style: TextStyle(fontSize: 13)),
+          title: const Text('GPS Takeoff Lock (>= 7 sats)',
+              style: TextStyle(fontSize: 12.5)),
           value: s.gpsTakeoffLock,
           onChanged: (v) =>
               widget.controller.updateSettings(s.copyWith(gpsTakeoffLock: v)),
         ),
         const Divider(color: Colors.white12),
-        const _SectionTitle('Calibração de Sensores'),
+        const _DjiGroupHeader('Sensors & Emergency'),
         Row(
           children: [
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () {
+              child: _DjiFlatBtn(
+                label: 'Calibrate Gyro',
+                onTap: () {
                   widget.controller.calibrateGyro();
                   ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                        content: Text('Calibração de Giroscópio enviada ao L900!')),
+                    const SnackBar(content: Text('Calibração de Giroscópio enviada!')),
                   );
                 },
-                icon: const Icon(Icons.balance, size: 16),
-                label: const Text('Giroscópio', style: TextStyle(fontSize: 12)),
               ),
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: OutlinedButton.icon(
-                onPressed: () => showDialog(
+              child: _DjiFlatBtn(
+                label: 'Calibrate Compass',
+                onTap: () => showDialog(
                   context: context,
                   builder: (_) =>
                       CompassCalibrationDialog(controller: widget.controller),
                 ),
-                icon: const Icon(Icons.explore, size: 16),
-                label: const Text('Bússola', style: TextStyle(fontSize: 12)),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _DjiFlatBtn(
+                label: 'Emergency Stop',
+                danger: true,
+                onTap: () async {
+                  final ok = await showEmergencyStopConfirmation(context);
+                  if (ok) widget.controller.emergencyStop();
+                },
               ),
             ),
           ],
         ),
-        if (widget.controller.connectionMode == DroneConnectionMode.simulator) ...[
+        if (widget.controller.connectionMode ==
+            DroneConnectionMode.simulator) ...[
           const SizedBox(height: 12),
-          const _SectionTitle('Teste Rápido (Modo Simulador)'),
-          Wrap(
-            spacing: 8,
+          const _DjiGroupHeader('Simulator Battery Test'),
+          Row(
             children: [
-              ActionChip(
-                label: const Text('Simular Bateria 28%'),
-                onPressed: () => widget.controller.debugDrainBatteryTo(28),
+              Expanded(
+                child: _DjiFlatBtn(
+                  label: 'Test 28% (Yellow)',
+                  onTap: () => widget.controller.debugDrainBatteryTo(28),
+                ),
               ),
-              ActionChip(
-                label: const Text('Simular Bateria 19% (Auto-RTH)'),
-                onPressed: () => widget.controller.debugDrainBatteryTo(19),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _DjiFlatBtn(
+                  label: 'Test 19% (Auto-RTH)',
+                  danger: true,
+                  onTap: () => widget.controller.debugDrainBatteryTo(19),
+                ),
               ),
             ],
           ),
@@ -245,63 +275,61 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const _SectionTitle('Unidades de Medida'),
-        SegmentedButton<UnitSystem>(
-          segments: const [
-            ButtonSegment(value: UnitSystem.metric, label: Text('Métrico (m / m/s)')),
-            ButtonSegment(value: UnitSystem.imperial, label: Text('Imperial (ft / mph)')),
+        const _DjiGroupHeader('Aircraft'),
+        _DjiSegmentRow<UnitSystem>(
+          label: 'Units',
+          selected: s.unitSystem,
+          options: const [
+            (UnitSystem.metric, 'Metric (m)'),
+            (UnitSystem.imperial, 'Imperial (ft)'),
           ],
-          selected: {s.unitSystem},
-          onSelectionChanged: (v) =>
-              widget.controller.updateSettings(s.copyWith(unitSystem: v.first)),
+          onSelected: (v) =>
+              widget.controller.updateSettings(s.copyWith(unitSystem: v)),
         ),
         const SizedBox(height: 12),
-        const _SectionTitle('Perfil de Velocidade / Sensibilidade'),
-        SegmentedButton<SpeedProfile>(
-          segments: const [
-            ButtonSegment(value: SpeedProfile.cine, label: Text('Cine (30%)')),
-            ButtonSegment(value: SpeedProfile.normal, label: Text('Normal (60%)')),
-            ButtonSegment(value: SpeedProfile.sport, label: Text('Sport (100%)')),
+        _DjiSegmentRow<SpeedProfile>(
+          label: 'Gain & Speed Mode',
+          selected: s.speedProfile,
+          options: const [
+            (SpeedProfile.cine, 'Cine'),
+            (SpeedProfile.normal, 'Normal'),
+            (SpeedProfile.sport, 'Sport'),
           ],
-          selected: {s.speedProfile},
-          onSelectionChanged: (v) =>
-              widget.controller.updateSettings(s.copyWith(speedProfile: v.first)),
+          onSelected: (v) =>
+              widget.controller.updateSettings(s.copyWith(speedProfile: v)),
         ),
         const SizedBox(height: 12),
-        const _SectionTitle('Stick Mode (Joysticks Virtuais)'),
-        SegmentedButton<StickMode>(
-          segments: const [
-            ButtonSegment(value: StickMode.mode1, label: Text('Mode 1')),
-            ButtonSegment(value: StickMode.mode2, label: Text('Mode 2')),
-            ButtonSegment(value: StickMode.mode3, label: Text('Mode 3')),
+        _DjiSegmentRow<StickMode>(
+          label: 'Stick Mode',
+          selected: s.stickMode,
+          options: const [
+            (StickMode.mode1, 'Mode 1'),
+            (StickMode.mode2, 'Mode 2'),
+            (StickMode.mode3, 'Mode 3'),
           ],
-          selected: {s.stickMode},
-          onSelectionChanged: (v) =>
-              widget.controller.updateSettings(s.copyWith(stickMode: v.first)),
+          onSelected: (v) =>
+              widget.controller.updateSettings(s.copyWith(stickMode: v)),
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Exibir Joysticks Virtuais na tela',
-              style: TextStyle(fontSize: 13)),
-          subtitle: const Text('Desative se estiver usando o rádio físico',
-              style: TextStyle(fontSize: 11, color: DjiTheme.textSecondary)),
+          title: const Text('Virtual Joysticks on Screen',
+              style: TextStyle(fontSize: 12.5)),
           value: s.showVirtualJoysticks,
           onChanged: (v) => widget.controller
               .updateSettings(s.copyWith(showVirtualJoysticks: v)),
         ),
-        const _SectionTitle('Trim (Ajuste Fino de Deriva)'),
-        _SliderRow(
-          label: 'Trim Pitch (Frente/Trás)',
-          valueLabel: s.pitchTrim.toStringAsFixed(2),
+        _DjiSlider(
+          label: 'Pitch Trim',
+          valueText: s.pitchTrim.toStringAsFixed(2),
           value: s.pitchTrim,
           min: -0.20,
           max: 0.20,
           onChanged: (v) =>
               widget.controller.updateSettings(s.copyWith(pitchTrim: v)),
         ),
-        _SliderRow(
-          label: 'Trim Roll (Esq/Dir)',
-          valueLabel: s.rollTrim.toStringAsFixed(2),
+        _DjiSlider(
+          label: 'Roll Trim',
+          valueText: s.rollTrim.toStringAsFixed(2),
           value: s.rollTrim,
           min: -0.20,
           max: 0.20,
@@ -316,113 +344,165 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const _SectionTitle('Assistentes Visuais'),
+        const _DjiGroupHeader('Video & Photo'),
+        _DjiSegmentRow<VideoCodec>(
+          label: 'Coding Format',
+          selected: s.videoCodec,
+          options: const [
+            (VideoCodec.h264, 'H.264'),
+            (VideoCodec.h265, 'H.265'),
+          ],
+          onSelected: (v) =>
+              widget.controller.updateSettings(s.copyWith(videoCodec: v)),
+        ),
+        const SizedBox(height: 12),
+        _DjiSegmentRow<String>(
+          label: 'Anti-Flicker',
+          selected: s.antiFlicker,
+          options: const [
+            ('Auto', 'Auto'),
+            ('50 Hz', '50 Hz'),
+            ('60 Hz', '60 Hz'),
+          ],
+          onSelected: (v) =>
+              widget.controller.updateSettings(s.copyWith(antiFlicker: v)),
+        ),
+        const SizedBox(height: 10),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Grade dos Terços & Diagonais',
-              style: TextStyle(fontSize: 13)),
+          title: const Text('Gridlines', style: TextStyle(fontSize: 12.5)),
           value: s.showGridlines,
           onChanged: (v) =>
               widget.controller.updateSettings(s.copyWith(showGridlines: v)),
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('Histograma Flutuante', style: TextStyle(fontSize: 13)),
-          value: s.showHistogram,
-          onChanged: (v) =>
-              widget.controller.updateSettings(s.copyWith(showHistogram: v)),
-        ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Máscara Vertical 9:16 (Reels/TikTok)',
-              style: TextStyle(fontSize: 13)),
+          title: const Text('9:16 Vertical Guide',
+              style: TextStyle(fontSize: 12.5)),
           value: s.showVerticalMask916,
           onChanged: (v) => widget.controller
               .updateSettings(s.copyWith(showVerticalMask916: v)),
-        ),
-        const _SectionTitle('Codec de Gravação'),
-        SegmentedButton<VideoCodec>(
-          segments: const [
-            ButtonSegment(value: VideoCodec.h264, label: Text('H.264')),
-            ButtonSegment(value: VideoCodec.h265, label: Text('H.265 (HEVC)')),
-          ],
-          selected: {s.videoCodec},
-          onSelectionChanged: (v) =>
-              widget.controller.updateSettings(s.copyWith(videoCodec: v.first)),
-        ),
-        const SizedBox(height: 12),
-        const _SectionTitle('Anti-Flicker (Brasil: 60 Hz)'),
-        SegmentedButton<String>(
-          segments: const [
-            ButtonSegment(value: 'Auto', label: Text('Auto')),
-            ButtonSegment(value: '50 Hz', label: Text('50 Hz')),
-            ButtonSegment(value: '60 Hz', label: Text('60 Hz')),
-          ],
-          selected: {s.antiFlicker},
-          onSelectionChanged: (v) =>
-              widget.controller.updateSettings(s.copyWith(antiFlicker: v.first)),
         ),
       ],
     );
   }
 
   Widget _buildTransmissionTab(FlightSettings s) {
+    final diag = widget.controller.diagnostics;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const _SectionTitle('Link Wi-Fi 5G (L900 / RX Drone)'),
-        SegmentedButton<bool>(
-          segments: const [
-            ButtonSegment(value: true, label: Text('HD (1080p)')),
-            ButtonSegment(value: false, label: Text('Smooth (Baixa Latência)')),
-          ],
-          selected: {s.hdVideoDefinition},
-          onSelectionChanged: (v) => widget.controller
-              .updateSettings(s.copyWith(hdVideoDefinition: v.first)),
+        const _DjiGroupHeader('L900 Wi-Fi 5G Link Diagnostics'),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1A1D24),
+            borderRadius: BorderRadius.circular(6),
+            border: Border.all(
+              color: diag.packetsReceived > 0
+                  ? DjiTheme.djiGreen
+                  : Colors.white12,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                diag.statusText,
+                style: TextStyle(
+                  color: diag.packetsReceived > 0
+                      ? DjiTheme.djiGreen
+                      : DjiTheme.djiYellow,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 12,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'Wi-Fi: ${diag.ssid.isEmpty ? "Desconhecido" : diag.ssid}  |  Android Wi-Fi Bind: ${diag.boundToWifi ? "ATIVO" : "Inativo"}',
+                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+              Text(
+                'IP Local: ${diag.localIp}  |  Gateway Drone: ${diag.droneIp}',
+                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+              Text(
+                'TX: ${diag.packetsSent} pkts  |  RX: ${diag.packetsReceived} pkts  |  Família: ${diag.detectedFamily}',
+                style: const TextStyle(color: Colors.white60, fontSize: 11),
+              ),
+            ],
+          ),
         ),
         const SizedBox(height: 12),
-        const _SectionTitle('Banda de Frequência'),
-        SegmentedButton<bool>(
-          segments: const [
-            ButtonSegment(value: true, label: Text('5.8 GHz (5G Wi-Fi)')),
-            ButtonSegment(value: false, label: Text('2.4 GHz')),
-          ],
-          selected: {s.frequency58Ghz},
-          onSelectionChanged: (v) => widget.controller
-              .updateSettings(s.copyWith(frequency58Ghz: v.first)),
-        ),
-        const SizedBox(height: 14),
-        const _SectionTitle('Espectro de Canais (dBm / MHz)'),
-        Container(
-          height: 80,
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: Colors.black38,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: Colors.white12),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: List.generate(18, (i) {
-              final noisy = i == 4 || i == 11;
-              final h = noisy ? 52.0 : (18.0 + (i % 4) * 6.0);
-              return Expanded(
-                child: Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 2),
-                  height: h,
-                  decoration: BoxDecoration(
-                    color: noisy ? DjiTheme.djiRed : DjiTheme.djiGreen,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-              );
-            }),
-          ),
+        const _DjiGroupHeader('Protocolo & IP Manual do L900'),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: L900ProtocolProfile.values.map((prof) {
+            final sel = L900ProtocolConfig.activeProfile == prof;
+            return ChoiceChip(
+              label: Text(prof.name, style: const TextStyle(fontSize: 11)),
+              selected: sel,
+              onSelected: (_) {
+                setState(() => L900ProtocolConfig.activeProfile = prof);
+              },
+            );
+          }).toList(),
         ),
         const SizedBox(height: 10),
-        Text(
-          'IP Drone: ${L900ProtocolConfig.droneIp} | Controle UDP: ${L900ProtocolConfig.controlUdpPort} | Vídeo UDP: ${L900ProtocolConfig.videoUdpPort}',
-          style: const TextStyle(color: DjiTheme.textSecondary, fontSize: 11),
+        Row(
+          children: [
+            Expanded(
+              flex: 2,
+              child: TextField(
+                controller: _ipCtrl,
+                style: const TextStyle(fontSize: 12),
+                decoration: const InputDecoration(
+                  labelText: 'IP do Drone',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                controller: _portCtrl,
+                keyboardType: TextInputType.number,
+                style: const TextStyle(fontSize: 12),
+                decoration: const InputDecoration(
+                  labelText: 'Porta UDP',
+                  isDense: true,
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF0084FF),
+              ),
+              onPressed: () async {
+                L900ProtocolConfig.droneIp = _ipCtrl.text.trim();
+                L900ProtocolConfig.controlUdpPort =
+                    int.tryParse(_portCtrl.text.trim()) ?? 8800;
+                await widget.controller
+                    .setConnectionMode(DroneConnectionMode.wifiL900);
+                await widget.controller.connect();
+              },
+              child: const Text('Conectar',
+                  style: TextStyle(color: Colors.white, fontSize: 12)),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        _DjiSegmentRow<bool>(
+          label: 'Definition',
+          selected: s.hdVideoDefinition,
+          options: const [(true, 'HD'), (false, 'Smooth')],
+          onSelected: (v) => widget.controller
+              .updateSettings(s.copyWith(hdVideoDefinition: v)),
         ),
       ],
     );
@@ -432,62 +512,125 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
     return const Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _SectionTitle('Aeronave & Protocolo'),
+        _DjiGroupHeader('Aircraft & App Info'),
         ListTile(
           contentPadding: EdgeInsets.zero,
-          title: Text('Modelo', style: TextStyle(fontSize: 13)),
-          trailing: Text('LYZRC L900 / L900 Pro 5G',
-              style: TextStyle(color: DjiTheme.textSecondary)),
+          title: Text('Model', style: TextStyle(fontSize: 12.5)),
+          trailing: Text('LYZRC L900 / L900 Pro',
+              style: TextStyle(color: Colors.white60, fontSize: 12)),
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
-          title: Text('Camada de Rede', style: TextStyle(fontSize: 13)),
-          trailing: Text('UDP/TCP Nativo (Sem DJI SDK)',
-              style: TextStyle(color: DjiTheme.djiGreen)),
+          title: Text('App Version', style: TextStyle(fontSize: 12.5)),
+          trailing: Text('SkyFly L900 v1.1.0',
+              style: TextStyle(color: Colors.white60, fontSize: 12)),
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
-          title: Text('Versão do App', style: TextStyle(fontSize: 13)),
-          trailing: Text('SkyFly L900 v1.0.0',
-              style: TextStyle(color: DjiTheme.textSecondary)),
+          title: Text('Network Engine', style: TextStyle(fontSize: 12.5)),
+          trailing: Text('Android Wi-Fi Bind + Multi-Probe UDP/TCP',
+              style: TextStyle(color: DjiTheme.djiGreen, fontSize: 11.5)),
         ),
       ],
     );
   }
 }
 
-class _SectionTitle extends StatelessWidget {
+class _DjiGroupHeader extends StatelessWidget {
   final String text;
-  const _SectionTitle(this.text);
+  const _DjiGroupHeader(this.text);
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         text,
         style: const TextStyle(
-          color: DjiTheme.textSecondary,
+          color: Colors.white54,
           fontSize: 11,
           fontWeight: FontWeight.w600,
-          letterSpacing: 0.4,
         ),
       ),
     );
   }
 }
 
-class _SliderRow extends StatelessWidget {
+class _DjiSegmentRow<T> extends StatelessWidget {
   final String label;
-  final String valueLabel;
+  final T selected;
+  final List<(T, String)> options;
+  final ValueChanged<T> onSelected;
+
+  const _DjiSegmentRow({
+    required this.label,
+    required this.selected,
+    required this.options,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          flex: 4,
+          child: Text(label,
+              style: const TextStyle(color: Colors.white, fontSize: 12.5)),
+        ),
+        Expanded(
+          flex: 6,
+          child: Container(
+            height: 30,
+            decoration: BoxDecoration(
+              color: const Color(0xFF282B33),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Row(
+              children: options.map((opt) {
+                final active = opt.$1 == selected;
+                return Expanded(
+                  child: GestureDetector(
+                    onTap: () => onSelected(opt.$1),
+                    child: Container(
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: active ? Colors.white : Colors.transparent,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        opt.$2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: active ? Colors.black : Colors.white70,
+                          fontSize: 11,
+                          fontWeight:
+                              active ? FontWeight.w700 : FontWeight.normal,
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DjiSlider extends StatelessWidget {
+  final String label;
+  final String valueText;
   final double value;
   final double min;
   final double max;
   final ValueChanged<double> onChanged;
 
-  const _SliderRow({
+  const _DjiSlider({
     required this.label,
-    required this.valueLabel,
+    required this.valueText,
     required this.value,
     required this.min,
     required this.max,
@@ -497,26 +640,66 @@ class _SliderRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(label, style: const TextStyle(fontSize: 12)),
-            Text(valueLabel,
+            Text(valueText,
                 style: const TextStyle(
-                    color: DjiTheme.primaryBlue,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12)),
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600)),
           ],
         ),
-        Slider(
-          value: value.clamp(min, max),
-          min: min,
-          max: max,
-          onChanged: onChanged,
+        SliderTheme(
+          data: SliderTheme.of(context).copyWith(
+            activeTrackColor: Colors.white,
+            inactiveTrackColor: Colors.white24,
+            thumbColor: Colors.white,
+            trackHeight: 2,
+          ),
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChanged: onChanged,
+          ),
         ),
       ],
+    );
+  }
+}
+
+class _DjiFlatBtn extends StatelessWidget {
+  final String label;
+  final VoidCallback onTap;
+  final bool danger;
+
+  const _DjiFlatBtn({
+    required this.label,
+    required this.onTap,
+    this.danger = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 32,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: danger ? DjiTheme.djiRed : const Color(0xFF282B33),
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Text(
+          label,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+              color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+        ),
+      ),
     );
   }
 }
