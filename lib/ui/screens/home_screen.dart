@@ -28,6 +28,11 @@ class _HomeScreenState extends State<HomeScreen> {
       DeviceOrientation.landscapeRight,
       DeviceOrientation.portraitUp,
     ]);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        context.read<DroneController>().requestUserLocation();
+      }
+    });
   }
 
   @override

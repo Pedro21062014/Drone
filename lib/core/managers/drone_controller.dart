@@ -50,6 +50,8 @@ class DroneController extends ChangeNotifier {
   List<FlightLogEntry> _flightLogs = [];
   List<CapturedMediaItem> _mediaItems = [];
   LatLng? _lastKnownDroneLatLng;
+  LatLng? _userLocation;
+  bool _locationPermissionGranted = false;
   DateTime? _flightStartTime;
   double _flightMaxAlt = 0;
   double _flightMaxDist = 0;
@@ -69,9 +71,60 @@ class DroneController extends ChangeNotifier {
   List<FlightLogEntry> get flightLogs => List.unmodifiable(_flightLogs);
   List<CapturedMediaItem> get mediaItems => List.unmodifiable(_mediaItems);
   LatLng? get lastKnownDroneLatLng => _lastKnownDroneLatLng;
+  LatLng? get userLocation => _userLocation;
+  bool get locationPermissionGranted => _locationPermissionGranted;
 
   DroneController() {
     _initStorage();
+  }
+
+  /// Solicita permissão real de localização GPS (Android/iOS) e centraliza
+  /// os mapas e o ponto Home do simulador na posição real do usuário.
+  Future<LatLng?> requestUserLocation() async {
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return _userLocation;
+
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        _locationPermissionGranted = false;
+        notifyListeners();
+        return null;
+      }
+
+      _locationPermissionGranted = true;
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 8),
+        ),
+      );
+
+      final latLng = LatLng(pos.latitude, pos.longitude);
+      _userLocation = latLng;
+      _lastKnownDroneLatLng ??= latLng;
+
+      if (_adapter is SimulatorDroneAdapter) {
+        (_adapter as SimulatorDroneAdapter)
+            .setInitialLocation(pos.latitude, pos.longitude);
+      }
+      if (!_telemetry.isMotorsArmed) {
+        _telemetry = _telemetry.copyWith(
+          latitude: pos.latitude,
+          longitude: pos.longitude,
+          homeLatitude: pos.latitude,
+          homeLongitude: pos.longitude,
+        );
+      }
+      notifyListeners();
+      return latLng;
+    } catch (_) {
+      return _userLocation;
+    }
   }
 
   Future<void> _initStorage() async {

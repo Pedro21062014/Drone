@@ -46,6 +46,17 @@ class SimulatorDroneAdapter implements DroneProtocolAdapter {
     _rthTargetAlt = altMeters;
   }
 
+  void setInitialLocation(double lat, double lng) {
+    if (_state.isMotorsArmed) return;
+    _state = _state.copyWith(
+      latitude: lat,
+      longitude: lng,
+      homeLatitude: lat,
+      homeLongitude: lng,
+    );
+    _telemetryController.add(_state);
+  }
+
   @override
   Future<bool> connect() async {
     _state = _state.copyWith(

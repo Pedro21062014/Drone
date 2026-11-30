@@ -69,7 +69,8 @@ class ProfileScreen extends StatelessWidget {
               options: MapOptions(initialCenter: lastPos, initialZoom: 16.5),
               children: [
                 TileLayer(
-                  urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                  urlTemplate:
+                      'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
                   userAgentPackageName: 'com.skyfly.l900',
                 ),
                 MarkerLayer(

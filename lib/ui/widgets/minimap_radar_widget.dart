@@ -114,124 +114,124 @@ class _MiniBtn extends StatelessWidget {
   }
 }
 
-class _MiniMapView extends StatelessWidget {
+class _MiniMapView extends StatefulWidget {
   final DroneTelemetry telemetry;
 
   const _MiniMapView({required this.telemetry});
 
   @override
+  State<_MiniMapView> createState() => _MiniMapViewState();
+}
+
+class _MiniMapViewState extends State<_MiniMapView> {
+  final MapController _mapController = MapController();
+  bool _satellite = true;
+
+  @override
+  void didUpdateWidget(covariant _MiniMapView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.telemetry.latitude != widget.telemetry.latitude ||
+        oldWidget.telemetry.longitude != widget.telemetry.longitude) {
+      try {
+        _mapController.move(
+          LatLng(widget.telemetry.latitude, widget.telemetry.longitude),
+          _mapController.camera.zoom,
+        );
+      } catch (_) {}
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final dronePos = LatLng(telemetry.latitude, telemetry.longitude);
-    final homePos = LatLng(telemetry.homeLatitude, telemetry.homeLongitude);
-    final trailPoints = telemetry.flightTrail
+    final dronePos =
+        LatLng(widget.telemetry.latitude, widget.telemetry.longitude);
+    final homePos =
+        LatLng(widget.telemetry.homeLatitude, widget.telemetry.homeLongitude);
+    final trailPoints = widget.telemetry.flightTrail
         .map((p) => LatLng(p[0], p[1]))
         .toList();
 
     return Stack(
       fit: StackFit.expand,
       children: [
-        // Fundo cartográfico elegante enquanto os tiles OSM carregam ou offline
-        CustomPaint(painter: _OfflineMapBackdropPainter()),
         FlutterMap(
+          mapController: _mapController,
           options: MapOptions(
             initialCenter: dronePos,
             initialZoom: 16.5,
-            backgroundColor: Colors.transparent,
+            backgroundColor: const Color(0xFF1A202B),
             interactionOptions: const InteractionOptions(
               flags: InteractiveFlag.none,
             ),
           ),
           children: [
             TileLayer(
-              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+              urlTemplate: _satellite
+                  ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
+                  : 'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
               userAgentPackageName: 'com.skyfly.l900',
             ),
-        if (trailPoints.length >= 2)
-          PolylineLayer(
-            polylines: [
-              Polyline(
-                points: trailPoints,
-                color: DjiTheme.djiGreen,
-                strokeWidth: 2.5,
+            if (trailPoints.length >= 2)
+              PolylineLayer(
+                polylines: [
+                  Polyline(
+                    points: trailPoints,
+                    color: DjiTheme.djiGreen,
+                    strokeWidth: 2.5,
+                  ),
+                ],
               ),
-            ],
-          ),
-        MarkerLayer(
-          markers: [
-            Marker(
-              point: homePos,
-              width: 22,
-              height: 22,
-              child: Container(
-                decoration: const BoxDecoration(
-                  color: DjiTheme.djiYellow,
-                  shape: BoxShape.circle,
-                ),
-                alignment: Alignment.center,
-                child: const Text(
-                  'H',
-                  style: TextStyle(
-                    color: Colors.black,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12,
+            MarkerLayer(
+              markers: [
+                Marker(
+                  point: homePos,
+                  width: 22,
+                  height: 22,
+                  child: Container(
+                    decoration: const BoxDecoration(
+                      color: DjiTheme.djiYellow,
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: const Text(
+                      'H',
+                      style: TextStyle(
+                        color: Colors.black,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
-            Marker(
-              point: dronePos,
-              width: 24,
-              height: 24,
-              child: Transform.rotate(
-                angle: telemetry.yawDeg * math.pi / 180.0,
-                child: const Icon(
-                  Icons.navigation,
-                  color: DjiTheme.primaryBlue,
-                  size: 20,
+                Marker(
+                  point: dronePos,
+                  width: 24,
+                  height: 24,
+                  child: Transform.rotate(
+                    angle: widget.telemetry.yawDeg * math.pi / 180.0,
+                    child: const Icon(
+                      Icons.navigation,
+                      color: DjiTheme.primaryBlue,
+                      size: 20,
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
           ],
         ),
-      ],
-    ),
+        // Botão rápido Satélite / Mapa no canto superior esquerdo do minimapa
+        Positioned(
+          left: 4,
+          top: 4,
+          child: _MiniBtn(
+            icon: _satellite ? Icons.satellite : Icons.map_outlined,
+            onTap: () => setState(() => _satellite = !_satellite),
+          ),
+        ),
       ],
     );
   }
-}
-
-class _OfflineMapBackdropPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    // Fundo verde-claro cartográfico estilo DJI Fly (Pág. 4)
-    canvas.drawRect(
-      Offset.zero & size,
-      Paint()..color = const Color(0xFFD5E4C8),
-    );
-    // Rio azul suave atravessando o mapa
-    final river = Path()
-      ..moveTo(size.width * 0.15, size.height)
-      ..quadraticBezierTo(
-          size.width * 0.45, size.height * 0.55, size.width * 0.85, 0);
-    canvas.drawPath(
-      river,
-      Paint()
-        ..color = const Color(0xFF9AC5E8)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 14,
-    );
-    // Vias sutis
-    final road = Paint()
-      ..color = Colors.white70
-      ..strokeWidth = 2.0;
-    canvas.drawLine(
-        Offset(0, size.height * 0.35), Offset(size.width, size.height * 0.6), road);
-    canvas.drawLine(
-        Offset(size.width * 0.25, 0), Offset(size.width * 0.65, size.height), road);
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 class _AttitudeRadarView extends StatelessWidget {
