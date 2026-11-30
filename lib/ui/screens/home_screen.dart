@@ -274,21 +274,21 @@ class _HomeScreenState extends State<HomeScreen> {
           const SizedBox(height: 18),
           Container(
             height: 130,
+            width: 130,
             decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: RadialGradient(
-                colors: [
-                  DjiTheme.primaryBlue.withValues(alpha: 0.25),
-                  Colors.transparent,
-                ],
-              ),
+              borderRadius: BorderRadius.circular(28),
+              boxShadow: [
+                BoxShadow(
+                  color: DjiTheme.primaryBlue.withValues(alpha: 0.35),
+                  blurRadius: 24,
+                  spreadRadius: 2,
+                ),
+              ],
             ),
-            child: const Center(
-              child: Icon(
-                Icons.airplanemode_active,
-                size: 74,
-                color: Colors.white,
-              ),
+            clipBehavior: Clip.antiAlias,
+            child: Image.asset(
+              'assets/icon/app_icon.png',
+              fit: BoxFit.cover,
             ),
           ),
           const SizedBox(height: 18),
