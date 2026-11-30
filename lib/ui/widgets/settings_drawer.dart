@@ -434,6 +434,35 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
                 'Família: ${diag.detectedFamily}  |  Stream: ${diag.activeVideoTransport}',
                 style: const TextStyle(color: Colors.white54, fontSize: 10.5),
               ),
+              if (diag.savedDefaultLabel.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Padrão salvo: ${diag.savedDefaultLabel}',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: DjiTheme.djiGreen,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    GestureDetector(
+                      onTap: () => widget.controller.clearLearnedDefault(),
+                      child: const Text(
+                        'Resetar',
+                        style: TextStyle(
+                          color: DjiTheme.djiYellow,
+                          fontSize: 10.5,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),

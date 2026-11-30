@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import '../managers/storage_manager.dart';
 import '../models/drone_telemetry.dart';
 import '../models/waypoint_model.dart';
 import 'drone_protocol_adapter.dart';
@@ -21,6 +22,7 @@ class L900LinkDiagnostics {
   final int videoPacketsReceived;
   final int decodedFrames;
   final String activeVideoTransport;
+  final String savedDefaultLabel;
   final String statusText;
   final String cameraStatusText;
 
@@ -28,39 +30,38 @@ class L900LinkDiagnostics {
     this.ssid = '',
     this.localIp = '',
     this.droneIp = '192.168.1.1',
-    this.detectedFamily = 'RxDrone FH< + JieLi CTP',
+    this.detectedFamily = 'AutoDetect Multi-Porta',
     this.boundToWifi = false,
     this.packetsSent = 0,
     this.packetsReceived = 0,
     this.videoPacketsReceived = 0,
     this.decodedFrames = 0,
     this.activeVideoTransport = 'Sondando câmera...',
+    this.savedDefaultLabel = '',
     this.statusText = 'Desconectado',
     this.cameraStatusText = 'Aguardando vídeo',
   });
 }
 
-/// Adaptador real Wi-Fi 5G para LYZRC L900 / L900 Pro:
-/// - Telemetria e controle contínuos (FH< / FH> UDP:3456, S2X, CooingDV, CTP: BAT_STATUS)
-/// - Watchdog periódico de Wi-Fi RSSI, gateway DHCP e re-sincronização automática
-/// - Descoberta multi-transporte da câmera:
-///   1) JieLi CTP (TCP:3333 -> UDP:2224 fragmentos 20B / UDP:6666 RFC2435 RTP-JPEG & H.264)
-///   2) FLOW-UFO / BL60x (UDP:8800/8801 0x93 + ACK 0xEF 0x02)
-///   3) KY UFO / CooingDV RTSP (TCP:7070/554 + UDP:7099 heartbeat 01 01)
-///   4) HTTP MJPEG (TCP:8080) & Lewei (TCP:7060 H.264)
-///   5) Decodificador H.264/H.265 nativo (MediaCodec Android / VideoToolbox iOS)
+/// Adaptador Wi-Fi 5G para LYZRC L900 / L900 Pro / HFun Pro / RX Drone:
+/// - AutoDetect inteligente em múltiplas portas UDP/TCP/RTSP/HTTP com pacotes de ativação (wakeup)
+/// - Salva automaticamente a porta/transporte que respondeu como padrão para conexões futuras
+/// - Telemetria e controle contínuos (FH< / FH>, S2X, CooingDV, CTP: BAT_STATUS)
+/// - Decodificação nativa H.264/H.265 (MediaCodec Android / VideoToolbox iOS) + MJPEG/RTP
 class L900UdpAdapter implements DroneProtocolAdapter {
+  final StorageManager _storage = StorageManager();
+
   final _telemetryController = StreamController<DroneTelemetry>.broadcast();
   final _videoController = StreamController<Uint8List>.broadcast();
   final _diagController = StreamController<L900LinkDiagnostics>.broadcast();
 
   RawDatagramSocket? _controlSocket;
   final Map<int, RawDatagramSocket> _udpListeners = {};
+  final Map<int, RtpVideoReassembler> _portRtpReassemblers = {};
   Socket? _ctpSocket;
 
   final JieLiCtpStreamParser _ctpParser = JieLiCtpStreamParser();
   final JieLi2224FragmentReassembler _jieli2224 = JieLi2224FragmentReassembler();
-  final RtpVideoReassembler _rtpReassembler = RtpVideoReassembler();
   final Bl60xFlowVideoReassembler _bl60xReassembler = Bl60xFlowVideoReassembler();
   final H264NativeDecoder _h264Decoder = H264NativeDecoder();
 
@@ -73,6 +74,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   Timer? _refreshTimer;
   Timer? _cameraEscalationTimer;
   Timer? _flowProbeTimer;
+  Timer? _genericWakeupTimer;
   Timer? _autonomousTimer;
 
   ControlInput _lastInput = const ControlInput();
@@ -80,6 +82,8 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
   String _resolvedDroneIp = L900ProtocolConfig.droneIp;
   WifiLinkInfo _wifiInfo = const WifiLinkInfo();
+  int _activeControlPort = L900ProtocolConfig.controlUdpPort;
+  String _activeControlProtocol = 'fh'; // 'fh', 's2x', 'cooing'
 
   int _txCount = 0;
   int _rxCount = 0;
@@ -95,9 +99,12 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   DateTime? _lastVideoFrameAt;
   DateTime? _lastVideoPktAt;
 
-  String _detectedFamily = 'RxDrone FH< + JieLi CTP';
+  String _detectedFamily = 'AutoDetect Multi-Porta';
   String _activeVideoTransport = 'Iniciando...';
   String _cameraStatusText = 'Buscando stream de vídeo...';
+  LearnedDroneEndpoint? _learnedDefault;
+  bool _savedCurrentSessionWinner = false;
+  int? _lockedGenericUdpPort;
 
   // Estado JieLi CTP
   int _jieliWidth = 640;
@@ -120,6 +127,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   // Controle de escalonamento de probes
   bool _fallbackProbesStarted = false;
   int _lastSentSatsHint = 0;
+  int _wakeupTick = 0;
 
   @override
   Stream<DroneTelemetry> get telemetryStream => _telemetryController.stream;
@@ -137,7 +145,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
     String status;
     if (_rxCount == 0) {
-      status = 'Wi-Fi conectado ($_resolvedDroneIp) • Aguardando resposta do drone';
+      status = 'Wi-Fi conectado ($_resolvedDroneIp) • Sondando portas do drone...';
     } else if (videoFresh && telemetryFresh) {
       status = 'Conectado ($_detectedFamily) • Telemetria e Vídeo ativos';
     } else if (videoFresh) {
@@ -147,6 +155,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     } else {
       status = 'Pacotes RX: $_rxCount • Reconectando telemetria/vídeo...';
     }
+
+    final savedLabel = _learnedDefault != null &&
+            _learnedDefault!.videoLabel.isNotEmpty
+        ? '${_learnedDefault!.videoLabel} (${_learnedDefault!.droneIp})'
+        : '';
 
     return L900LinkDiagnostics(
       ssid: _wifiInfo.ssid,
@@ -159,6 +172,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       videoPacketsReceived: _videoRxCount,
       decodedFrames: _decodedFramesCount,
       activeVideoTransport: _activeVideoTransport,
+      savedDefaultLabel: savedLabel,
       statusText: status,
       cameraStatusText: _cameraStatusText,
     );
@@ -175,6 +189,12 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     }
   }
 
+  Future<void> clearLearnedDefault() async {
+    _learnedDefault = null;
+    await _storage.clearLearnedEndpoint();
+    _emitDiagnostics();
+  }
+
   @override
   Future<bool> connect() async {
     if (_disposed || _connecting) return _telemetry.isConnected;
@@ -182,7 +202,12 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     try {
       await _cleanupTransport(keepControllers: true);
 
-      // 1. Vincula tráfego ao Wi-Fi do drone no Android e descobre IP do Gateway
+      // 1. Carrega padrão aprendido automaticamente em conexões anteriores
+      _learnedDefault = await _storage.loadLearnedEndpoint();
+      _savedCurrentSessionWinner = false;
+      _lockedGenericUdpPort = null;
+
+      // 2. Vincula tráfego ao Wi-Fi do drone no Android e descobre IP do Gateway
       _wifiInfo = await WifiNetworkBridge.getWifiInfo(bindFirst: true);
       _resolvedDroneIp = _resolveTargetDroneIp(_wifiInfo);
       if (!L900ProtocolConfig.manualEndpointOverride &&
@@ -190,28 +215,27 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         L900ProtocolConfig.droneIp = _resolvedDroneIp;
       }
 
-      // 2. Abre sockets UDP ANTES de enviar handshakes (regra JieLi/BL60x/FH)
+      _activeControlPort = _resolveInitialControlPort();
+      _activeControlProtocol = _resolveInitialControlProtocol();
+
+      // 3. Abre TODOS os sockets UDP ANTES de enviar handshakes/wakeups
       _controlSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       _controlSocket?.broadcastEnabled = true;
       _attachUdpDrainListener(_controlSocket!, isControlPort: true);
 
       final portsToBind = <int>{
         L900ProtocolConfig.controlUdpPort,
+        _activeControlPort,
         3456,
         3457,
-        L900ProtocolConfig.videoUdpPortPrimary, // 6666
-        L900ProtocolConfig.videoUdpPortSecondary, // 2224
-        8800,
-        8801,
-        7099,
-        2228,
-        1234,
+        ...L900ProtocolConfig.autoDetectVideoUdpPorts,
+        40000,
       };
       for (final port in portsToBind) {
         await _bindFixedUdpPort(port);
       }
 
-      // 3. Emite estado inicial imediatamente com RSSI real do Wi-Fi
+      // 4. Emite estado inicial com RSSI real do Wi-Fi
       _telemetry = _telemetry.copyWith(
         isConnected: true,
         flightState: DroneFlightState.readyToFly,
@@ -220,7 +244,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       );
       _emitTelemetry();
 
-      // 4. Loop de envio 20 Hz (50 ms) para controle & keepalive UDP
+      // 5. Loop de envio 20 Hz (50 ms) para controle & keepalive UDP
       _controlTimer?.cancel();
       _controlTimer = Timer.periodic(
         L900ProtocolConfig.controlLoopInterval,
@@ -228,14 +252,14 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       );
       _transmitControlTick();
 
-      // 5. Loop periódico de atualização contínua de telemetria, RSSI Wi-Fi e watchdog
+      // 6. Loop periódico de atualização contínua de telemetria, RSSI Wi-Fi e watchdog
       _refreshTimer?.cancel();
       _refreshTimer = Timer.periodic(
         const Duration(milliseconds: 1500),
         (_) => _periodicLiveRefresh(),
       );
 
-      // 6. Inicia descoberta da câmera + telemetria CTP
+      // 7. Inicia descoberta da câmera (priorizando o padrão aprendido se existir!)
       _startCameraDiscovery();
       _emitDiagnostics();
       return true;
@@ -252,6 +276,14 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     }
   }
 
+  bool _learnedMatchesCurrentWifi() {
+    final learned = _learnedDefault;
+    if (learned == null) return false;
+    if (L900ProtocolConfig.manualEndpointOverride) return false;
+    if (learned.ssid.isEmpty || _wifiInfo.ssid.isEmpty) return true;
+    return learned.ssid == _wifiInfo.ssid;
+  }
+
   String _resolveTargetDroneIp(WifiLinkInfo info) {
     if (L900ProtocolConfig.manualEndpointOverride &&
         L900ProtocolConfig.droneIp.trim().isNotEmpty) {
@@ -260,7 +292,47 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     if (info.gatewayIp.isNotEmpty && info.gatewayIp != '0.0.0.0') {
       return info.gatewayIp;
     }
+    if (_learnedDefault != null && _learnedDefault!.droneIp.isNotEmpty) {
+      return _learnedDefault!.droneIp;
+    }
     return L900ProtocolConfig.droneIp;
+  }
+
+  int _resolveInitialControlPort() {
+    if (L900ProtocolConfig.manualEndpointOverride) {
+      return L900ProtocolConfig.controlUdpPort;
+    }
+    if (L900ProtocolConfig.activeProfile == L900ProtocolProfile.autoDetect &&
+        _learnedMatchesCurrentWifi() &&
+        _learnedDefault!.controlPort > 0) {
+      return _learnedDefault!.controlPort;
+    }
+    switch (L900ProtocolConfig.activeProfile) {
+      case L900ProtocolProfile.flowUfo:
+        return 8800;
+      case L900ProtocolProfile.lewei5G:
+        return 40000;
+      case L900ProtocolProfile.cooingDv:
+        return 7099;
+      case L900ProtocolProfile.rxDroneFhGps:
+      case L900ProtocolProfile.fullhanVison:
+      case L900ProtocolProfile.autoDetect:
+        return L900ProtocolConfig.controlUdpPort;
+    }
+  }
+
+  String _resolveInitialControlProtocol() {
+    switch (L900ProtocolConfig.activeProfile) {
+      case L900ProtocolProfile.lewei5G:
+        return 's2x';
+      case L900ProtocolProfile.cooingDv:
+        return 'cooing';
+      case L900ProtocolProfile.flowUfo:
+      case L900ProtocolProfile.rxDroneFhGps:
+      case L900ProtocolProfile.fullhanVison:
+      case L900ProtocolProfile.autoDetect:
+        return 'fh';
+    }
   }
 
   Future<void> _bindFixedUdpPort(int port) async {
@@ -275,8 +347,12 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _udpListeners[port] = sock;
       _attachUdpDrainListener(sock, boundPort: port);
     } catch (_) {
-      // Alguns dispositivos/SOs bloqueiam bind em porta já usada; outros sockets continuam ativos.
+      // Se o SO impedir bind em porta específica, demais sockets continuam operacionais.
     }
+  }
+
+  RtpVideoReassembler _rtpForPort(int port) {
+    return _portRtpReassemblers.putIfAbsent(port, () => RtpVideoReassembler());
   }
 
   /// Drena TODOS os datagramas pendentes a cada evento de leitura para nunca perder fragmentos em rajada.
@@ -311,6 +387,18 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   }) {
     if (data.isEmpty) return;
 
+    // Atualiza IP real do drone se o pacote veio de um IP de rede local diferente durante AutoDetect
+    if (!L900ProtocolConfig.manualEndpointOverride &&
+        _decodedFramesCount == 0 &&
+        sourceAddress.isNotEmpty &&
+        sourceAddress != '0.0.0.0' &&
+        sourceAddress != _wifiInfo.localIp &&
+        !sourceAddress.startsWith('127.')) {
+      if (_wifiInfo.gatewayIp.isEmpty || sourceAddress == _wifiInfo.gatewayIp) {
+        _resolvedDroneIp = sourceAddress;
+      }
+    }
+
     // 1. Porta JieLi 2224: fragmentos de 20 bytes (<BxHIII4x) ou JPEG completo
     if (localPort == L900ProtocolConfig.videoUdpPortSecondary ||
         localPort == 2224) {
@@ -319,16 +407,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       final units = _jieli2224.feedDatagram(data);
       if (units.isNotEmpty) {
         for (final u in units) {
-          _deliverVideoUnit(u);
+          _deliverVideoUnit(
+            u,
+            transportKey: 'jieli_ctp_3333',
+            port: 2224,
+          );
         }
         return;
       }
-      // Fallback caso o pacote na 2224 seja RTP/JPEG ou Annex-B direto
-      final rtpUnits =
-          _rtpReassembler.feedPacket(data, sourceTag: 'JieLi UDP:$localPort');
+      final rtpUnits = _rtpForPort(2224)
+          .feedPacket(data, sourceTag: 'JieLi UDP:2224');
       if (rtpUnits.isNotEmpty) {
         for (final u in rtpUnits) {
-          _deliverVideoUnit(u);
+          _deliverVideoUnit(u, transportKey: 'jieli_ctp_3333', port: 2224);
         }
         return;
       }
@@ -339,15 +430,15 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         localPort == 6666) {
       _videoRxCount++;
       _lastVideoPktAt = DateTime.now();
-      final units =
-          _rtpReassembler.feedPacket(data, sourceTag: 'JieLi UDP:$localPort');
+      final units = _rtpForPort(6666)
+          .feedPacket(data, sourceTag: 'JieLi UDP:6666');
       for (final u in units) {
-        _deliverVideoUnit(u);
+        _deliverVideoUnit(u, transportKey: 'jieli_ctp_3333', port: 6666);
       }
       if (units.isNotEmpty) return;
     }
 
-    // 3. Portas 8800/8801 (FLOW-UFO / BL60x 0x93 ou telemetria)
+    // 3. Portas 8800/8801 (FLOW-UFO / BL60x 0x93)
     if ((localPort == 8800 || localPort == 8801 || sourcePort == 1234) &&
         data[0] == 0x93) {
       final res = _bl60xReassembler.feedPacket(data);
@@ -360,53 +451,92 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         _bl60xLastFragMask = res.fragMask;
         _sendBl60xAckIfDue(targetPort);
         if (res.completedJpeg != null) {
-          _deliverVideoUnit(DecodedVideoUnit(
-            kind: VideoPayloadKind.jpeg,
-            data: res.completedJpeg!,
-            transportTag: 'FLOW-UFO BL60x UDP:$targetPort',
-          ));
+          _deliverVideoUnit(
+            DecodedVideoUnit(
+              kind: VideoPayloadKind.jpeg,
+              data: res.completedJpeg!,
+              transportTag: 'FLOW-UFO BL60x UDP:$targetPort',
+            ),
+            transportKey: 'flow_$targetPort',
+            port: targetPort,
+          );
         }
         return;
       }
     }
 
-    // 4. Porta diagnóstica 1234: pode carregar fluxo JPEG/RTP alternativo em alguns L900
-    if (localPort == 1234 && data.length > 20) {
-      final units = _jieli2224.feedDatagram(data);
-      if (units.isNotEmpty) {
-        _videoRxCount++;
-        _lastVideoPktAt = DateTime.now();
-        for (final u in units) {
-          _deliverVideoUnit(u);
+    // 4. Portas UDP genéricas sondadas no AutoDetect (8888, 8080, 50000, 1234, 7070, 8000, 9000, 8800, 8801)
+    if (localPort == 8888 ||
+        localPort == 8080 ||
+        localPort == 50000 ||
+        localPort == 1234 ||
+        localPort == 7070 ||
+        localPort == 8000 ||
+        localPort == 9000 ||
+        localPort == 8800 ||
+        localPort == 8801) {
+      if (data.length >= 20) {
+        final jUnits = _jieli2224.feedDatagram(data);
+        if (jUnits.isNotEmpty) {
+          _videoRxCount++;
+          _lastVideoPktAt = DateTime.now();
+          _lockedGenericUdpPort ??= localPort;
+          for (final u in jUnits) {
+            _deliverVideoUnit(
+              u,
+              transportKey: 'udp_raw_$localPort',
+              port: localPort,
+            );
+          }
+          return;
         }
-        return;
-      }
-      final rtpUnits = _rtpReassembler.feedPacket(data, sourceTag: 'UDP:1234');
-      if (rtpUnits.isNotEmpty) {
-        _videoRxCount++;
-        _lastVideoPktAt = DateTime.now();
-        for (final u in rtpUnits) {
-          _deliverVideoUnit(u);
+        final rUnits = _rtpForPort(localPort).feedPacket(
+          data,
+          sourceTag: 'UDP:$localPort',
+        );
+        if (rUnits.isNotEmpty) {
+          _videoRxCount++;
+          _lastVideoPktAt = DateTime.now();
+          _lockedGenericUdpPort ??= localPort;
+          for (final u in rUnits) {
+            _deliverVideoUnit(
+              u,
+              transportKey: 'udp_raw_$localPort',
+              port: localPort,
+            );
+          }
+          return;
         }
-        return;
       }
     }
 
     // 5. Telemetria UDP (FH>, 0x66..0x99, CooingDV 7099, CooingDV JieLi 2228)
     final parsed = L900TelemetryParser.parseUdp(data);
     if (parsed.hasUpdate) {
+      if (L900ProtocolConfig.activeProfile == L900ProtocolProfile.autoDetect) {
+        if (sourcePort > 0 && sourcePort < 65536 && sourcePort != 2224 && sourcePort != 6666) {
+          _activeControlPort = sourcePort;
+        }
+        if (parsed.sourceTag != null && parsed.sourceTag!.contains('0x66')) {
+          _activeControlProtocol = 's2x';
+        }
+      }
       _applyParsedTelemetry(parsed);
       return;
     }
 
-    // 6. Último recurso: verifica se algum pacote na porta de controle/escuta contém JPEG bruto
-    if (data.length > 64) {
-      final rtpUnits = _rtpReassembler.feedPacket(data, sourceTag: 'UDP:$localPort');
-      if (rtpUnits.isNotEmpty) {
+    // 6. Último recurso: verifica se pacote no socket efêmero de controle trouxe vídeo JPEG/RTP/Annex-B
+    if (isControlSocket && data.length > 64) {
+      final rUnits = _rtpForPort(0).feedPacket(data, sourceTag: 'UDP:$sourcePort');
+      if (rUnits.isNotEmpty) {
         _videoRxCount++;
         _lastVideoPktAt = DateTime.now();
-        for (final u in rtpUnits) {
-          _deliverVideoUnit(u);
+        for (final u in rUnits) {
+          _deliverVideoUnit(
+            u,
+            transportKey: 'udp_raw_$sourcePort',
+            port: sourcePort,
+          );
         }
         return;
       }
@@ -482,11 +612,20 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   }
 
   /// Entrega quadro JPEG direto ou decodifica H.264/H.265 via decodificador nativo.
-  Future<void> _deliverVideoUnit(DecodedVideoUnit unit) async {
+  Future<void> _deliverVideoUnit(
+    DecodedVideoUnit unit, {
+    required String transportKey,
+    required int port,
+  }) async {
     if (_disposed) return;
 
     if (unit.kind == VideoPayloadKind.jpeg) {
-      _onDecodedJpegFrame(unit.data, unit.transportTag);
+      _onDecodedJpegFrame(
+        unit.data,
+        unit.transportTag,
+        transportKey: transportKey,
+        port: port,
+      );
       return;
     }
 
@@ -495,11 +634,21 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       isHevc: unit.kind == VideoPayloadKind.h265AnnexB,
     );
     if (decoded != null && decoded.length > 100 && !_disposed) {
-      _onDecodedJpegFrame(decoded, unit.transportTag);
+      _onDecodedJpegFrame(
+        decoded,
+        unit.transportTag,
+        transportKey: transportKey,
+        port: port,
+      );
     }
   }
 
-  void _onDecodedJpegFrame(Uint8List jpeg, String transportTag) {
+  void _onDecodedJpegFrame(
+    Uint8List jpeg,
+    String transportTag, {
+    required String transportKey,
+    required int port,
+  }) {
     if (_disposed || jpeg.length < 100) return;
     final isFirstFrame = _decodedFramesCount == 0;
     _decodedFramesCount++;
@@ -512,15 +661,42 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     }
 
     if (isFirstFrame) {
-      // Encerra probes paralelos de outras famílias assim que o stream real estabilizar
       _stopSecondaryVideoClients(exceptTag: transportTag);
+      _persistWinningTransport(
+        transportKey: transportKey,
+        label: transportTag,
+        port: port,
+      );
       _emitDiagnostics();
     } else if (_decodedFramesCount % 30 == 0) {
       _emitDiagnostics();
     }
   }
 
-  // ==================== DESCOBERTA MULTI-TRANSPORTE DA CÂMERA ====================
+  void _persistWinningTransport({
+    required String transportKey,
+    required String label,
+    required int port,
+  }) {
+    if (_savedCurrentSessionWinner) return;
+    _savedCurrentSessionWinner = true;
+
+    final learned = LearnedDroneEndpoint(
+      ssid: _wifiInfo.ssid,
+      droneIp: _resolvedDroneIp,
+      controlPort: _activeControlPort,
+      videoTransportKey: transportKey,
+      videoLabel: label,
+      videoPort: port,
+      ctpAccessVer: _jieliAccessVer,
+      ctpFormat: _jieliFormat,
+      updatedAt: DateTime.now(),
+    );
+    _learnedDefault = learned;
+    unawaited(_storage.saveLearnedEndpoint(learned));
+  }
+
+  // ==================== DESCOBERTA MULTI-TRANSPORTE & AUTO-PADRÃO ====================
 
   void _startCameraDiscovery() {
     _cameraEscalationTimer?.cancel();
@@ -550,16 +726,53 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       return;
     }
 
-    // Padrão RxDrone / Fullhan / AutoDetect: inicia JieLi CTP TCP:3333 primeiro!
-    _activeVideoTransport = 'JieLi CTP TCP:3333';
-    _cameraStatusText = 'Conectando câmera JieLi (TCP:3333 -> UDP:2224/6666)...';
+    // Se AutoDetect já tem padrão aprendido que funcionou anteriormente, testa ele PRIMEIRO!
+    if (prof == L900ProtocolProfile.autoDetect && _learnedMatchesCurrentWifi()) {
+      final learned = _learnedDefault!;
+      _cameraStatusText =
+          'Usando padrão salvo: ${learned.videoLabel} (${learned.droneIp})...';
+      _activeVideoTransport = learned.videoLabel;
+      _launchLearnedTransport(learned);
+      _emitDiagnostics();
+
+      _cameraEscalationTimer = Timer.periodic(
+        const Duration(milliseconds: 2200),
+        (_) => _checkAndEscalateCameraDiscovery(),
+      );
+      return;
+    }
+
+    // Padrão inicial: JieLi CTP TCP:3333 + escalonamento automático para todas as portas
+    _activeVideoTransport = 'AutoDetect (JieLi 3333 + multi-porta)';
+    _cameraStatusText = 'Conectando JieLi CTP:3333 e preparando sondagem...';
     _connectJieliCtpVideo();
 
-    // Escalonamento inteligente se nenhum frame chegar nos primeiros segundos
     _cameraEscalationTimer = Timer.periodic(
-      const Duration(milliseconds: 2500),
+      const Duration(milliseconds: 2200),
       (_) => _checkAndEscalateCameraDiscovery(),
     );
+  }
+
+  void _launchLearnedTransport(LearnedDroneEndpoint learned) {
+    final k = learned.videoTransportKey;
+    if (k.startsWith('flow_')) {
+      _startFlowBl60xProbe();
+    } else if (k.startsWith('lewei_')) {
+      _startLeweiClient();
+    } else if (k.startsWith('rtsp_')) {
+      _startRtspProbes();
+    } else if (k.startsWith('http_')) {
+      _startHttpMjpegProbes();
+    } else if (k.startsWith('cooing_')) {
+      _startCooingDvJieliUdpHandshake();
+    } else if (k.startsWith('udp_raw_')) {
+      _startGenericUdpWakeupProbe(priorityPort: learned.videoPort);
+    } else {
+      _connectJieliCtpVideo(
+        accessVer: learned.ctpAccessVer,
+        format: learned.ctpFormat,
+      );
+    }
   }
 
   Future<void> _connectJieliCtpVideo({
@@ -600,23 +813,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         onDone: () => _scheduleJieliReconnect(),
       );
 
-      // 1. APP_ACCESS (type:"0" padrão JieLi DVRunning/SkyCam)
       _sendJieliCtp(
         'APP_ACCESS',
         '{"op":"PUT","param":{"type":"0","ver":"$accessVer"}}',
       );
 
-      // 2. Aguarda até 750ms pela resposta VIDEO_PARAM / KEEP_ALIVE_INTERVAL antes do OPEN_RT_STREAM
-      await Future.delayed(const Duration(milliseconds: 750));
+      await Future.delayed(const Duration(milliseconds: 700));
       if (_disposed || _ctpSocket != sock) return;
 
-      // 3. DATE_TIME obrigatório em vários firmwares AC79 antes de abrir vídeo
       _sendJieliCtp(
         'DATE_TIME',
         '{"op":"PUT","param":{"date":"${L900ProtocolConfig.formatJieliDate()}"}}',
       );
 
-      // 4. Keep-alive inicial + OPEN_RT_STREAM
       _sendJieliCtpKeepalive();
       _sendOpenRtStream();
 
@@ -626,7 +835,6 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         (_) => _sendJieliCtpKeepalive(),
       );
     } catch (_) {
-      // TCP:3333 indisponível neste modelo de drone -> ativa probes alternativos imediatamente!
       if (!_disposed && !_fallbackProbesStarted) {
         _startFallbackCameraProbes();
       }
@@ -700,7 +908,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     );
     _jieliStreamRequested = true;
     _cameraStatusText =
-        'OPEN_RT_STREAM enviado (${w}x$h@${_jieliFps}fps fmt:$_jieliFormat)';
+        'OPEN_RT_STREAM (${w}x$h@${_jieliFps}fps fmt:$_jieliFormat)';
     _emitDiagnostics();
   }
 
@@ -712,18 +920,19 @@ class L900UdpAdapter implements DroneProtocolAdapter {
   void _checkAndEscalateCameraDiscovery() {
     if (_disposed) return;
 
-    // Se já estamos recebendo frames recentemente, nada a escalar
     final hasFreshVideo = _lastVideoFrameAt != null &&
         DateTime.now().difference(_lastVideoFrameAt!).inSeconds < 4;
     if (hasFreshVideo) return;
 
-    // Se já recebeu vídeo antes mas caiu > 5s, reenvia OPEN_RT_STREAM / probe
+    // Queda temporária de stream já descoberto -> reabre rapidamente
     if (_decodedFramesCount > 0 &&
         _lastVideoFrameAt != null &&
         DateTime.now().difference(_lastVideoFrameAt!).inSeconds >= 5) {
       _cameraStatusText = 'Sinal da câmera interrompido • Reabrindo stream...';
       if (_ctpSocket != null) {
         _sendOpenRtStream();
+      } else if (_learnedDefault != null) {
+        _launchLearnedTransport(_learnedDefault!);
       } else {
         _connectJieliCtpVideo(accessVer: _jieliAccessVer, format: _jieliFormat);
       }
@@ -731,22 +940,18 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       return;
     }
 
-    // Ainda sem nenhum frame decodificado -> percorre variantes reais JieLi + fallbacks
     _ctpAttemptIndex++;
     if (_ctpAttemptIndex == 1) {
-      // Sky Cam / com.rcfpv.rxdrone variante confirmada: ver="2" com 640x480
+      // Ativa todas as sondas multi-porta + tenta JieLi ver="2" 640x480
       _connectJieliCtpVideo(accessVer: '2', format: 0);
       if (!_fallbackProbesStarted) {
         _startFallbackCameraProbes();
       }
     } else if (_ctpAttemptIndex == 2) {
-      // Tenta 1280x720 JPEG ou ver="20100"
       _connectJieliCtpVideo(accessVer: '20100', format: 0);
     } else if (_ctpAttemptIndex == 3) {
-      // Alguns lotes JieLi AC79 só entregam vídeo com format="1" (H.264)
       _connectJieliCtpVideo(accessVer: '25', format: 1);
     } else {
-      // Cicla periodicamente caso o usuário tenha conectado ao Wi-Fi depois de abrir a tela
       _ctpAttemptIndex = 0;
       _connectJieliCtpVideo(accessVer: '25', format: 0);
     }
@@ -756,14 +961,82 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     if (_fallbackProbesStarted || _disposed) return;
     _fallbackProbesStarted = true;
     _cameraStatusText =
-        'Sondando protocolos alternativos (FLOW 8800, RTSP 7070/554, HTTP 8080, Lewei 7060)...';
+        'AutoDetect sondando portas (8800/8801/8888/8080/50000/1234/7070/554/8554/7060)...';
     _emitDiagnostics();
 
     _startFlowBl60xProbe();
+    _startGenericUdpWakeupProbe();
     _startCooingDvJieliUdpHandshake();
     _startRtspProbes();
     _startHttpMjpegProbes();
     _startLeweiClient();
+  }
+
+  List<String> _candidateProbeIps() {
+    final ips = <String>[_resolvedDroneIp];
+    if (!L900ProtocolConfig.manualEndpointOverride && _wifiInfo.gatewayIp.isEmpty) {
+      for (final fb in L900ProtocolConfig.fallbackGatewayIps) {
+        if (!ips.contains(fb)) ips.add(fb);
+      }
+    }
+    return ips;
+  }
+
+  /// Envia pacotes mágicos de ativação (wakeup/heartbeat) em todas as portas UDP
+  /// usadas por placas L900 / HFun Pro / RX Drone / clones chineses para destravar a câmera.
+  void _startGenericUdpWakeupProbe({int? priorityPort}) {
+    _genericWakeupTimer?.cancel();
+    _wakeupTick = 0;
+
+    void sendWakeupBurst() {
+      if (_disposed) return;
+      final ports = priorityPort != null && _wakeupTick < 4
+          ? <int>[priorityPort]
+          : const <int>[8888, 50000, 8080, 1234, 7070, 7099, 8000, 9000];
+
+      final wakePayloads = const <List<int>>[
+        [0x01, 0x01], // KY-UFO / genérico
+        [0xEF, 0x00, 0x04, 0x00], // BL60x / HFun Pro wakeup
+        [0xEF, 0x01, 0x01], // Placas chinesas H.264/MJPEG
+        [0x01], // Trigger curto 1-byte
+        [0x42, 0x76], // "Bv" trigger alternativo
+      ];
+
+      final payload = wakePayloads[_wakeupTick % wakePayloads.length];
+      _wakeupTick++;
+
+      for (final ip in _candidateProbeIps()) {
+        final addr = InternetAddress(ip);
+        for (final port in ports) {
+          // Envia a partir do próprio socket vinculado àquela porta (importante para NAT/reply!)
+          final sock = _udpListeners[port] ?? _controlSocket;
+          sock?.send(payload, addr, port);
+          _txCount++;
+        }
+      }
+    }
+
+    sendWakeupBurst();
+    _genericWakeupTimer = Timer.periodic(
+      const Duration(milliseconds: 350),
+      (_) {
+        if (_disposed) return;
+        // Se já recebemos vídeo via outra família (ex: JieLi / RTSP / Lewei), não precisa continuar
+        if (_decodedFramesCount > 0 && _lockedGenericUdpPort == null) {
+          _genericWakeupTimer?.cancel();
+          return;
+        }
+        // Se já travou numa porta UDP genérica, mantém apenas o heartbeat leve nela!
+        if (_lockedGenericUdpPort != null) {
+          final p = _lockedGenericUdpPort!;
+          final sock = _udpListeners[p] ?? _controlSocket;
+          sock?.send(const [0x01, 0x01], InternetAddress(_resolvedDroneIp), p);
+          _txCount++;
+          return;
+        }
+        sendWakeupBurst();
+      },
+    );
   }
 
   void _startFlowBl60xProbe() {
@@ -772,14 +1045,16 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       const Duration(milliseconds: 220),
       (_) {
         if (_disposed) return;
-        final hasFreshJieli = _decodedFramesCount > 0 &&
-            _activeVideoTransport.contains('JieLi');
-        if (hasFreshJieli) return;
+        final hasOtherVideo = _decodedFramesCount > 0 &&
+            !_activeVideoTransport.contains('FLOW-UFO');
+        if (hasOtherVideo) return;
 
         final addr = InternetAddress(_resolvedDroneIp);
         if (_bl60xLockedPort == null) {
-          _controlSocket?.send(const [0xEF, 0x00, 0x04, 0x00], addr, 8800);
-          _udpListeners[8801]?.send(const [0xEF, 0x00, 0x04, 0x00], addr, 8801);
+          (_udpListeners[8800] ?? _controlSocket)
+              ?.send(const [0xEF, 0x00, 0x04, 0x00], addr, 8800);
+          (_udpListeners[8801] ?? _controlSocket)
+              ?.send(const [0xEF, 0x00, 0x04, 0x00], addr, 8801);
           _txCount += 2;
         } else {
           _sendBl60xAckIfDue(_bl60xLockedPort!);
@@ -850,8 +1125,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
 
     final endpoints = <(int, String, bool)>[
       (7070, '/webcam', true), // KY UFO / CooingDV + 7099 heartbeat
+      (7070, '/live', true),
       (554, '/live', false),
+      (554, '/stream', false),
       (554, '/ch00', false),
+      (8554, '/stream', false),
       (8554, '/live', false),
     ];
 
@@ -861,7 +1139,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         port: ep.$1,
         path: ep.$2,
         send7099Heartbeat: ep.$3,
-        onUnit: (u) => _deliverVideoUnit(u),
+        onUnit: (u) => _deliverVideoUnit(
+          u,
+          transportKey: 'rtsp_${ep.$1}',
+          port: ep.$1,
+        ),
         onConnected: (tag) {
           _detectedFamily = tag;
           _emitDiagnostics();
@@ -882,13 +1164,18 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       (8080, '/?action=stream'),
       (8080, '/video'),
       (8080, '/mjpeg'),
+      (80, '/?action=stream'),
     ];
     for (final ep in endpoints) {
       final client = HttpMjpegClient(
         host: _resolvedDroneIp,
         port: ep.$1,
         path: ep.$2,
-        onUnit: (u) => _deliverVideoUnit(u),
+        onUnit: (u) => _deliverVideoUnit(
+          u,
+          transportKey: 'http_${ep.$1}',
+          port: ep.$1,
+        ),
         onConnected: (tag) {
           _detectedFamily = tag;
           _emitDiagnostics();
@@ -904,7 +1191,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _leweiClient = LeweiTcpClient(
       host: _resolvedDroneIp,
       port: 7060,
-      onUnit: (u) => _deliverVideoUnit(u),
+      onUnit: (u) => _deliverVideoUnit(
+        u,
+        transportKey: 'lewei_7060',
+        port: 7060,
+      ),
       onConnected: (tag) {
         _detectedFamily = tag;
         _emitDiagnostics();
@@ -916,6 +1207,10 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     if (!exceptTag.contains('FLOW-UFO')) {
       _flowProbeTimer?.cancel();
       _flowProbeTimer = null;
+    }
+    if (_lockedGenericUdpPort == null) {
+      _genericWakeupTimer?.cancel();
+      _genericWakeupTimer = null;
     }
     if (!exceptTag.contains('RTSP')) {
       for (final c in _rtspClients) {
@@ -951,12 +1246,11 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       if (!L900ProtocolConfig.manualEndpointOverride) {
         L900ProtocolConfig.droneIp = newTargetIp;
       }
-      // Gateway mudou (ex: usuário conectou ao Wi-Fi do drone depois de entrar no app) -> re-negocia câmera!
       _decodedFramesCount = 0;
+      _savedCurrentSessionWinner = false;
       _startCameraDiscovery();
     }
 
-    // Recalcula tempo estimado de voo e mantém RSSI / sinais atualizados continuamente na UI
     if (_fallbackProbesStarted ||
         L900ProtocolConfig.activeProfile == L900ProtocolProfile.cooingDv) {
       _udpListeners[2228]?.send(
@@ -994,18 +1288,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     final addr = InternetAddress(_resolvedDroneIp);
     final prof = L900ProtocolConfig.activeProfile;
 
-    if (prof == L900ProtocolProfile.rxDroneFhGps ||
-        prof == L900ProtocolProfile.fullhanVison ||
-        prof == L900ProtocolProfile.autoDetect) {
-      final pkt = L900ProtocolConfig.buildFhRockerPacket(
-        roll: toByte(_lastInput.roll),
-        pitch: toByte(_lastInput.pitch),
-        throttle: toByte(_lastInput.throttle),
-        yaw: toByte(_lastInput.yaw),
-      );
-      _controlSocket?.send(pkt, addr, L900ProtocolConfig.controlUdpPort);
-      _txCount++;
-    } else if (prof == L900ProtocolProfile.lewei5G) {
+    if (prof == L900ProtocolProfile.lewei5G || _activeControlProtocol == 's2x') {
       final pkt = L900ProtocolConfig.buildS2xControlPacket(
         roll: toByte(_lastInput.roll),
         pitch: toByte(_lastInput.pitch),
@@ -1013,9 +1296,14 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         yaw: toByte(_lastInput.yaw),
         flags: _lastInput.headless ? 0x10 : 0x00,
       );
-      _controlSocket?.send(pkt, addr, 40000);
+      _controlSocket?.send(
+        pkt,
+        addr,
+        prof == L900ProtocolProfile.lewei5G ? 40000 : _activeControlPort,
+      );
       _txCount++;
-    } else if (prof == L900ProtocolProfile.cooingDv) {
+    } else if (prof == L900ProtocolProfile.cooingDv ||
+        _activeControlProtocol == 'cooing') {
       final pkt = L900ProtocolConfig.buildCooingDvControlPacket(
         roll: toByte(_lastInput.roll),
         pitch: toByte(_lastInput.pitch),
@@ -1024,6 +1312,15 @@ class L900UdpAdapter implements DroneProtocolAdapter {
         flags: _lastInput.headless ? 0x10 : 0x00,
       );
       _controlSocket?.send(pkt, addr, 7099);
+      _txCount++;
+    } else {
+      final pkt = L900ProtocolConfig.buildFhRockerPacket(
+        roll: toByte(_lastInput.roll),
+        pitch: toByte(_lastInput.pitch),
+        throttle: toByte(_lastInput.throttle),
+        yaw: toByte(_lastInput.yaw),
+      );
+      _controlSocket?.send(pkt, addr, _activeControlPort);
       _txCount++;
     }
 
@@ -1036,7 +1333,7 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     final pkt = L900ProtocolConfig.buildFhCommandPacket(funcPosi, funcData);
     final addr = InternetAddress(_resolvedDroneIp);
     for (int i = 0; i < 6; i++) {
-      _controlSocket?.send(pkt, addr, L900ProtocolConfig.controlUdpPort);
+      _controlSocket?.send(pkt, addr, _activeControlPort);
       _txCount++;
       await Future.delayed(const Duration(milliseconds: 40));
     }
@@ -1072,6 +1369,8 @@ class L900UdpAdapter implements DroneProtocolAdapter {
     _cameraEscalationTimer = null;
     _flowProbeTimer?.cancel();
     _flowProbeTimer = null;
+    _genericWakeupTimer?.cancel();
+    _genericWakeupTimer = null;
     _autonomousTimer?.cancel();
     _autonomousTimer = null;
 
@@ -1109,9 +1408,12 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       s.close();
     }
     _udpListeners.clear();
+    for (final r in _portRtpReassemblers.values) {
+      r.reset();
+    }
+    _portRtpReassemblers.clear();
 
     _jieli2224.reset();
-    _rtpReassembler.reset();
     _bl60xReassembler.reset();
     _ctpParser.clear();
     await _h264Decoder.reset();
@@ -1333,7 +1635,6 @@ class L900UdpAdapter implements DroneProtocolAdapter {
       _sendOpenRtStream();
     }
 
-    // CooingDV / KY-UFO switch camera (0x06 0x01 / 0x02)
     final camByte = useDownwardCamera ? 0x02 : 0x01;
     final addr = InternetAddress(_resolvedDroneIp);
     _controlSocket?.send([0x06, camByte], addr, 7099);

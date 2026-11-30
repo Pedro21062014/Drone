@@ -30,10 +30,36 @@ class L900ProtocolConfig {
   static int videoUdpPortPrimary = 6666;
   static int videoUdpPortSecondary = 2224;
 
-  static L900ProtocolProfile activeProfile = L900ProtocolProfile.rxDroneFhGps;
+  static L900ProtocolProfile activeProfile = L900ProtocolProfile.autoDetect;
 
   /// Intervalo real do `startGpsUdp(50)` no RxDrone = 50 ms (20 Hz)
   static const Duration controlLoopInterval = Duration(milliseconds: 50);
+
+  /// Portas UDP candidatas para AutoDetect de vídeo FPV (RxDrone, HFun Pro, FLOW-UFO, KY-UFO, genéricos)
+  static const List<int> autoDetectVideoUdpPorts = [
+    2224,
+    6666,
+    8800,
+    8801,
+    8888,
+    8080,
+    50000,
+    1234,
+    7070,
+    7099,
+    8000,
+    9000,
+    2228,
+  ];
+
+  /// IPs de gateway comuns em drones LYZRC L900 / HFun Pro / clones Wi-Fi
+  static const List<String> fallbackGatewayIps = [
+    '192.168.1.1',
+    '192.168.80.1',
+    '192.168.169.1',
+    '192.168.0.1',
+    '172.16.10.1',
+  ];
 
   // Cabeçalho binário EXATO de `com.fh.util.ProtocolOfGPS`: "FH<" (0x46 0x48 0x3C)
   static const int fhHeader0 = 0x46; // 'F'
@@ -221,6 +247,57 @@ class L900ProtocolConfig {
     return '${d.year.toString().padLeft(4, '0')}'
         '${two(d.month)}${two(d.day)}${two(d.hour)}${two(d.minute)}${two(d.second)}';
   }
+}
+
+/// Perfil/porta descobertos automaticamente no drone e salvos como padrão para reconexão imediata.
+class LearnedDroneEndpoint {
+  final String ssid;
+  final String droneIp;
+  final int controlPort;
+  final String videoTransportKey; // ex: 'jieli_ctp_3333', 'flow_8800', 'udp_8888', 'rtsp_7070', 'http_8080', 'lewei_7060'
+  final String videoLabel;
+  final int videoPort;
+  final String ctpAccessVer;
+  final int ctpFormat;
+  final DateTime updatedAt;
+
+  const LearnedDroneEndpoint({
+    required this.ssid,
+    required this.droneIp,
+    required this.controlPort,
+    required this.videoTransportKey,
+    required this.videoLabel,
+    required this.videoPort,
+    this.ctpAccessVer = '25',
+    this.ctpFormat = 0,
+    required this.updatedAt,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'ssid': ssid,
+        'droneIp': droneIp,
+        'controlPort': controlPort,
+        'videoTransportKey': videoTransportKey,
+        'videoLabel': videoLabel,
+        'videoPort': videoPort,
+        'ctpAccessVer': ctpAccessVer,
+        'ctpFormat': ctpFormat,
+        'updatedAt': updatedAt.toIso8601String(),
+      };
+
+  factory LearnedDroneEndpoint.fromJson(Map<String, dynamic> json) =>
+      LearnedDroneEndpoint(
+        ssid: json['ssid'] as String? ?? '',
+        droneIp: json['droneIp'] as String? ?? '192.168.1.1',
+        controlPort: json['controlPort'] as int? ?? 3456,
+        videoTransportKey: json['videoTransportKey'] as String? ?? '',
+        videoLabel: json['videoLabel'] as String? ?? '',
+        videoPort: json['videoPort'] as int? ?? 2224,
+        ctpAccessVer: json['ctpAccessVer'] as String? ?? '25',
+        ctpFormat: json['ctpFormat'] as int? ?? 0,
+        updatedAt: DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
+            DateTime.now(),
+      );
 }
 
 /// Mensagem decodificada do framing TCP/UDP JieLi CTP (`CTP:...`).

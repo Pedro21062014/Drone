@@ -206,6 +206,15 @@ class DroneController extends ChangeNotifier {
     return connect();
   }
 
+  Future<void> clearLearnedDefault() async {
+    if (_adapter is L900UdpAdapter) {
+      await (_adapter as L900UdpAdapter).clearLearnedDefault();
+      notifyListeners();
+    } else {
+      await _storage.clearLearnedEndpoint();
+    }
+  }
+
   Future<void> disconnect() async {
     _controlLoopTimer?.cancel();
     _rthCountdownTimer?.cancel();

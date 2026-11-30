@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
+import 'package:skyfly_l900/core/managers/storage_manager.dart';
 import 'package:skyfly_l900/core/models/drone_telemetry.dart';
 import 'package:skyfly_l900/core/models/flight_log.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
@@ -290,5 +291,45 @@ void main() {
     expect(restored.filePath, '/tmp/photo_100.jpg');
     expect(restored.frameCount, 1);
     expect(restored.type, MediaType.photo);
+  });
+
+  test('AutoDetect é perfil padrão e LearnedDroneEndpoint persiste em StorageManager', () async {
+    SharedPreferences.setMockInitialValues({});
+    expect(L900ProtocolConfig.activeProfile, L900ProtocolProfile.autoDetect);
+    expect(
+      L900ProtocolConfig.autoDetectVideoUdpPorts,
+      containsAll([2224, 6666, 8800, 8888, 8080, 50000, 1234, 7070]),
+    );
+
+    final storage = StorageManager();
+    final learned = LearnedDroneEndpoint(
+      ssid: 'L900-5G-1234',
+      droneIp: '192.168.1.1',
+      controlPort: 8800,
+      videoTransportKey: 'udp_raw_8888',
+      videoLabel: 'UDP:8888 Raw JPEG',
+      videoPort: 8888,
+      updatedAt: DateTime(2026, 11, 30, 14, 0),
+    );
+    await storage.saveLearnedEndpoint(learned);
+    final loaded = await storage.loadLearnedEndpoint();
+    expect(loaded, isNotNull);
+    expect(loaded!.videoPort, 8888);
+    expect(loaded.videoTransportKey, 'udp_raw_8888');
+    expect(loaded.droneIp, '192.168.1.1');
+
+    await storage.clearLearnedEndpoint();
+    expect(await storage.loadLearnedEndpoint(), isNull);
+  });
+
+  testWidgets('HomeScreen renderiza em tela larga landscape 850x390 sem overflow', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(850, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(const SkyFlyApp());
+    expect(find.text('GO FLY'), findsOneWidget);
+    expect(find.text('LYZRC L900 PRO'), findsOneWidget);
   });
 }

@@ -4,12 +4,14 @@ import 'dart:typed_data';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/flight_log.dart';
+import '../protocol/l900_protocol_config.dart';
 
 class StorageManager {
   static const _logsKey = 'skyfly_flight_logs_v1';
   static const _mediaKey = 'skyfly_captured_media_v1';
   static const _lastLatKey = 'skyfly_last_drone_lat';
   static const _lastLngKey = 'skyfly_last_drone_lng';
+  static const _learnedEndpointKey = 'skyfly_learned_drone_endpoint_v1';
 
   Future<List<FlightLogEntry>> loadFlightLogs() async {
     final prefs = await SharedPreferences.getInstance();
@@ -129,6 +131,33 @@ class StorageManager {
       if (await d.exists()) {
         await d.delete(recursive: true);
       }
+    } catch (_) {}
+  }
+
+  Future<LearnedDroneEndpoint?> loadLearnedEndpoint() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_learnedEndpointKey);
+      if (raw == null || raw.isEmpty) return null;
+      final map = jsonDecode(raw);
+      if (map is Map<String, dynamic>) {
+        return LearnedDroneEndpoint.fromJson(map);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> saveLearnedEndpoint(LearnedDroneEndpoint endpoint) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_learnedEndpointKey, jsonEncode(endpoint.toJson()));
+    } catch (_) {}
+  }
+
+  Future<void> clearLearnedEndpoint() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_learnedEndpointKey);
     } catch (_) {}
   }
 }

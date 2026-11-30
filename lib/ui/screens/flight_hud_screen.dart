@@ -56,7 +56,6 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
   void dispose() {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
     ]);
@@ -157,16 +156,17 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             ),
           ),
 
-          // OVERLAYS DO HUD COM SafeArea LATERAL (evita que a câmera frontal / notch tampe os botões!)
-          SafeArea(
-            left: true,
-            right: true,
-            top: false,
-            bottom: false,
-            minimum: const EdgeInsets.symmetric(horizontal: 10),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
+          // OVERLAYS DO HUD: protege apenas o lado que tem câmera frontal/notch sem afastar a borda direita!
+          Builder(
+            builder: (context) {
+              final viewPad = MediaQuery.viewPaddingOf(context);
+              final leftPad = viewPad.left > 0 ? viewPad.left + 2.0 : 8.0;
+              final rightPad = viewPad.right > 0 ? viewPad.right : 8.0;
+              return Padding(
+                padding: EdgeInsets.only(left: leftPad, right: rightPad),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
                 // 2. JOYSTICKS VIRTUAIS (quando ativados)
                 if (s.showVirtualJoysticks)
                   Align(
@@ -189,7 +189,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+                  padding: const EdgeInsets.fromLTRB(4, 6, 2, 2),
                   child: Row(
                     children: [
                       // Voltar (<)
@@ -299,7 +299,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
 
                 // BARRINHA AMARELA DE BATERIA RTH ESTILO DJI FLY
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
                   child: DjiTopBatteryBar(snapshot: battSnap),
                 ),
               ],
@@ -334,9 +334,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
 
           // 5. LATERAL ESQUERDA CLEAN (Waypoints, Takeoff/Land, RTH H, FocusTrack, Joysticks toggle, Minimapa)
           Positioned(
-            left: 14,
-            top: 66,
-            bottom: 12,
+            left: 6,
+            top: 64,
+            bottom: 10,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -459,9 +459,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
 
           // 6. COLUNA DIREITA DE CAPTURA (Idêntica à Página 4 e 6 do PDF DJI Fly)
           Positioned(
-            right: 16,
-            top: 64,
-            bottom: 52,
+            right: 2,
+            top: 60,
+            bottom: 48,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -624,7 +624,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
           // 7. MENU EXPANDIDO DE VÍDEO/FOTO EM COLUNAS (Página 6 do PDF)
           if (_showCaptureMenu)
             Positioned(
-              right: 76,
+              right: 66,
               top: 76,
               bottom: 64,
               child: Container(
@@ -737,7 +737,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
 
           // 8. RODAPÉ DIREITO CLEAN: PARÂMETROS DE CÂMERA + BOTÃO PRO (Pág. 4)
           Positioned(
-            right: 14,
+            right: 2,
             bottom: 10,
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -794,7 +794,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
           // 9. PAINEL FLUTUANTE DE EXPOSIÇÃO MANUAL PRO (Página 5 do PDF)
           if (_showProPanel)
             Positioned(
-              right: 76,
+              right: 66,
               bottom: 52,
               child: Container(
                 width: 248,
@@ -977,8 +977,10 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                 ),
               ),
             ),
-              ],
-            ),
+                  ],
+                ),
+              );
+            },
           ),
         ],
       ),

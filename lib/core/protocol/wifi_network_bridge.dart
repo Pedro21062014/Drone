@@ -129,6 +129,7 @@ class WifiNetworkBridge {
     if (ip.startsWith('192.168.1.')) return score + 90; // KY-UFO / CooingDV / L900
     if (ip.startsWith('192.168.8.')) return score + 85; // L900 Pro lote alternativo
     if (ip.startsWith('192.168.0.')) return score + 80; // Lewei / L900
+    if (ip.startsWith('172.16.10.')) return score + 82; // L900 / HFun chipset alternativo
     if (ip.startsWith('192.168.4.')) return score + 75;
     if (ip.startsWith('192.168.')) return score + 50;
     if (ip.startsWith('172.16.')) return score + 40;

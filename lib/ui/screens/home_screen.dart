@@ -26,7 +26,6 @@ class _HomeScreenState extends State<HomeScreen> {
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.landscapeLeft,
       DeviceOrientation.landscapeRight,
-      DeviceOrientation.portraitUp,
     ]);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -39,6 +38,9 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget build(BuildContext context) {
     final ctrl = context.watch<DroneController>();
     final isSim = ctrl.connectionMode == DroneConnectionMode.simulator;
+    final viewPad = MediaQuery.viewPaddingOf(context);
+    final leftInset = viewPad.left > 0 ? viewPad.left + 2.0 : 14.0;
+    final rightInset = viewPad.right > 0 ? viewPad.right : 12.0;
 
     return Scaffold(
       backgroundColor: const Color(0xFF0A0C10),
@@ -66,39 +68,42 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           ),
-          SafeArea(
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              leftInset,
+              viewPad.top > 0 ? viewPad.top + 4.0 : 12.0,
+              rightInset,
+              viewPad.bottom > 0 ? viewPad.bottom + 4.0 : 10.0,
+            ),
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final isLandscape = constraints.maxWidth > 580;
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 18, 10),
-                  child: Column(
-                    children: [
-                      Expanded(
-                        child: Row(
-                          children: [
-                            // Coluna Esquerda (Search + Before You Fly + QuickTransfer/Album)
-                            SizedBox(
-                              width: isLandscape
-                                  ? constraints.maxWidth * 0.33
-                                  : constraints.maxWidth * 0.48,
-                              child: _buildLeftColumn(context),
-                            ),
-                            const Spacer(),
-                            // Direita: Título + Toggle Simulador/Wi-Fi + Botão azul GO FLY
-                            SizedBox(
-                              width: isLandscape
-                                  ? constraints.maxWidth * 0.38
-                                  : constraints.maxWidth * 0.44,
-                              child: _buildRightOverlay(context, ctrl, isSim),
-                            ),
-                          ],
-                        ),
+                return Column(
+                  children: [
+                    Expanded(
+                      child: Row(
+                        children: [
+                          // Coluna Esquerda (Search + Before You Fly + QuickTransfer/Album)
+                          SizedBox(
+                            width: isLandscape
+                                ? constraints.maxWidth * 0.33
+                                : constraints.maxWidth * 0.48,
+                            child: _buildLeftColumn(context),
+                          ),
+                          const Spacer(),
+                          // Direita: Título + Toggle Simulador/Wi-Fi + Botão azul GO FLY
+                          SizedBox(
+                            width: isLandscape
+                                ? constraints.maxWidth * 0.36
+                                : constraints.maxWidth * 0.44,
+                            child: _buildRightOverlay(context, ctrl, isSim),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 6),
-                      _buildBottomNavBar(context),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(height: 6),
+                    _buildBottomNavBar(context),
+                  ],
                 );
               },
             ),
