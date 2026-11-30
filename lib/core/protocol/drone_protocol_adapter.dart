@@ -49,6 +49,7 @@ class OrbitConfig {
 abstract class DroneProtocolAdapter {
   Stream<DroneTelemetry> get telemetryStream;
   Stream<Uint8List> get videoFrameStream;
+  Stream<DroneEventMessage> get eventStream;
   bool get isSimulated;
 
   Future<bool> connect();
@@ -64,6 +65,7 @@ abstract class DroneProtocolAdapter {
   Future<void> emergencyStop();
 
   Future<void> setHeadless(bool enabled);
+  Future<void> setGpsMode(bool enabled);
   Future<void> calibrateGyro();
   Future<void> calibrateCompass();
 

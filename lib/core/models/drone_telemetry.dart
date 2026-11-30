@@ -16,6 +16,29 @@ enum DroneConnectionMode {
   wifiL900,
 }
 
+enum DroneEventSeverity {
+  info,
+  success,
+  warning,
+  error,
+}
+
+class DroneEventMessage {
+  final String code;
+  final String title;
+  final String? detail;
+  final DroneEventSeverity severity;
+  final DateTime timestamp;
+
+  DroneEventMessage({
+    required this.code,
+    required this.title,
+    this.detail,
+    this.severity = DroneEventSeverity.info,
+    DateTime? timestamp,
+  }) : timestamp = timestamp ?? DateTime.now();
+}
+
 class DroneTelemetry {
   final DroneFlightState flightState;
   final bool isConnected;
@@ -42,9 +65,15 @@ class DroneTelemetry {
   final double batteryVoltage; // V (ex: 7.4V)
   final double drainRatePercentPerSec; // %/s medido em voo
   final int estimatedRemainingFlightSec;
+  final int lowVoltageLevel; // 0=normal, 1=IsLowVtg1, 2=IsLowVtg2
 
   // GPS & Link Wi-Fi 5G
   final int satellites;
+  final bool gpsModeEnabled; // true = GPS Hold ativo | false = Modo Indoor/Óptico (GPS desativado)
+  final bool gpsLocationOk; // data[20] & 0x01 (posicionamento GPS válido)
+  final int planeFlagBit0; // data[12] & 0x0F (estado de armamento / RTH / failsafe)
+  final int planeFlagBit1; // (data[12] >> 4) & 0x0F (1=GPS/Hold, 8=Indoor/Light, etc.)
+  final String flightModeLabel; // ex: 'GPS', 'Indoor', 'Take Off', 'Land', 'Return'
   final int wifiSignalPercent; // 0..100
   final int wifiRssiDbm; // ex: -52 dBm
 
@@ -78,7 +107,13 @@ class DroneTelemetry {
     this.batteryVoltage = 8.40,
     this.drainRatePercentPerSec = 0.085,
     this.estimatedRemainingFlightSec = 1140,
+    this.lowVoltageLevel = 0,
     this.satellites = 0,
+    this.gpsModeEnabled = false,
+    this.gpsLocationOk = false,
+    this.planeFlagBit0 = 0,
+    this.planeFlagBit1 = 0,
+    this.flightModeLabel = '',
     this.wifiSignalPercent = 0,
     this.wifiRssiDbm = -90,
     this.gimbalTiltDeg = 0.0,
@@ -109,7 +144,13 @@ class DroneTelemetry {
     double? batteryVoltage,
     double? drainRatePercentPerSec,
     int? estimatedRemainingFlightSec,
+    int? lowVoltageLevel,
     int? satellites,
+    bool? gpsModeEnabled,
+    bool? gpsLocationOk,
+    int? planeFlagBit0,
+    int? planeFlagBit1,
+    String? flightModeLabel,
     int? wifiSignalPercent,
     int? wifiRssiDbm,
     double? gimbalTiltDeg,
@@ -141,7 +182,13 @@ class DroneTelemetry {
           drainRatePercentPerSec ?? this.drainRatePercentPerSec,
       estimatedRemainingFlightSec:
           estimatedRemainingFlightSec ?? this.estimatedRemainingFlightSec,
+      lowVoltageLevel: lowVoltageLevel ?? this.lowVoltageLevel,
       satellites: satellites ?? this.satellites,
+      gpsModeEnabled: gpsModeEnabled ?? this.gpsModeEnabled,
+      gpsLocationOk: gpsLocationOk ?? this.gpsLocationOk,
+      planeFlagBit0: planeFlagBit0 ?? this.planeFlagBit0,
+      planeFlagBit1: planeFlagBit1 ?? this.planeFlagBit1,
+      flightModeLabel: flightModeLabel ?? this.flightModeLabel,
       wifiSignalPercent: wifiSignalPercent ?? this.wifiSignalPercent,
       wifiRssiDbm: wifiRssiDbm ?? this.wifiRssiDbm,
       gimbalTiltDeg: gimbalTiltDeg ?? this.gimbalTiltDeg,

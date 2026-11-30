@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../core/managers/drone_controller.dart';
 import '../../core/models/drone_telemetry.dart';
+import '../../core/protocol/l900_protocol_config.dart';
 import '../../core/theme/dji_theme.dart';
 import 'album_screen.dart';
 import 'flight_hud_screen.dart';
@@ -265,6 +266,9 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 4),
             GestureDetector(
               onTap: () {
+                if (isSim) {
+                  L900ProtocolConfig.manualEndpointOverride = false;
+                }
                 ctrl.setConnectionMode(
                   isSim
                       ? DroneConnectionMode.wifiL900
@@ -292,7 +296,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: Text(
                         isSim
                             ? 'Simulador (Toque p/ Wi-Fi 5G)'
-                            : 'L900 Wi-Fi 5G (Toque p/ Sim)',
+                            : 'L900 Auto Wi-Fi 5G (Toque p/ Sim)',
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Colors.white70,
@@ -324,7 +328,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     color: DjiTheme.djiGreen, size: 14),
                 const SizedBox(width: 4),
                 Text(
-                  isSim ? '92%' : 'L900 5G',
+                  isSim ? '92%' : 'Auto Wi-Fi',
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
               ],

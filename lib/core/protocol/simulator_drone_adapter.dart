@@ -12,6 +12,7 @@ import 'drone_protocol_adapter.dart';
 class SimulatorDroneAdapter implements DroneProtocolAdapter {
   final _telemetryController = StreamController<DroneTelemetry>.broadcast();
   final _videoController = StreamController<Uint8List>.broadcast();
+  final _eventController = StreamController<DroneEventMessage>.broadcast();
 
   Timer? _physicsTimer;
   ControlInput _input = const ControlInput();
@@ -29,6 +30,9 @@ class SimulatorDroneAdapter implements DroneProtocolAdapter {
     batteryPercent: 92.0,
     batteryVoltage: 8.22,
     satellites: 16,
+    gpsModeEnabled: true,
+    gpsLocationOk: true,
+    flightModeLabel: 'GPS',
     wifiSignalPercent: 96,
     wifiRssiDbm: -45,
   );
@@ -38,6 +42,9 @@ class SimulatorDroneAdapter implements DroneProtocolAdapter {
 
   @override
   Stream<Uint8List> get videoFrameStream => _videoController.stream;
+
+  @override
+  Stream<DroneEventMessage> get eventStream => _eventController.stream;
 
   @override
   bool get isSimulated => true;
@@ -63,6 +70,9 @@ class SimulatorDroneAdapter implements DroneProtocolAdapter {
       isConnected: true,
       flightState: DroneFlightState.readyToFly,
       satellites: 16,
+      gpsModeEnabled: true,
+      gpsLocationOk: true,
+      flightModeLabel: 'GPS',
       wifiSignalPercent: 96,
       wifiRssiDbm: -45,
       batteryPercent: 92.0,
@@ -337,13 +347,46 @@ class SimulatorDroneAdapter implements DroneProtocolAdapter {
   Future<void> setHeadless(bool enabled) async {
     _state = _state.copyWith(headlessMode: enabled);
     _telemetryController.add(_state);
+    _eventController.add(DroneEventMessage(
+      code: enabled ? 'headless_on' : 'headless_off',
+      title: enabled ? 'Modo Headless ativado' : 'Modo Headless desativado',
+    ));
   }
 
   @override
-  Future<void> calibrateGyro() async {}
+  Future<void> setGpsMode(bool enabled) async {
+    _state = _state.copyWith(
+      gpsModeEnabled: enabled,
+      flightModeLabel: enabled ? 'GPS' : 'Indoor',
+    );
+    _telemetryController.add(_state);
+    _eventController.add(DroneEventMessage(
+      code: enabled ? 'gps_mode_on' : 'gps_mode_off',
+      title: enabled
+          ? 'Modo GPS ativado (Hold)'
+          : 'GPS desativado — Modo Indoor (Óptico)',
+      severity:
+          enabled ? DroneEventSeverity.success : DroneEventSeverity.warning,
+    ));
+  }
 
   @override
-  Future<void> calibrateCompass() async {}
+  Future<void> calibrateGyro() async {
+    _eventController.add(DroneEventMessage(
+      code: 'cal_gyro_ok',
+      title: 'Giroscópio calibrado com sucesso!',
+      severity: DroneEventSeverity.success,
+    ));
+  }
+
+  @override
+  Future<void> calibrateCompass() async {
+    _eventController.add(DroneEventMessage(
+      code: 'cal_compass_horiz',
+      title: 'Calibração da bússola: gire o drone na horizontal (360°)',
+      severity: DroneEventSeverity.info,
+    ));
+  }
 
   @override
   Future<void> startOrbit(OrbitConfig config) async {
@@ -452,5 +495,6 @@ class SimulatorDroneAdapter implements DroneProtocolAdapter {
     _physicsTimer?.cancel();
     _telemetryController.close();
     _videoController.close();
+    _eventController.close();
   }
 }

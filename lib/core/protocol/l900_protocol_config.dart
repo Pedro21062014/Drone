@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import '../models/drone_telemetry.dart';
 
 enum L900ProtocolProfile {
   rxDroneFhGps, // Protocolo EXATO extraído do RxDrone 1.0.34 (FH< UDP:3456 + JieLi CTP TCP:3333 -> UDP:2224/6666)
@@ -14,8 +15,8 @@ enum L900ProtocolProfile {
 /// Constantes reais extraídas do APK oficial RxDrone 1.0.34 (`ProtocolOfGPS` & `UDPClientGPS`)
 /// e protocolos verificados da linha L900 / JieLi / FLOW-UFO / KY-UFO / Lewei.
 class L900ProtocolConfig {
-  /// IP padrão (sobrescrito automaticamente pelo Gateway Wi-Fi detectado: 192.168.1.1 / 192.168.80.1 / 192.168.169.1)
-  static String droneIp = '192.168.1.1';
+  /// IP padrão (sobrescrito automaticamente pelo Gateway Wi-Fi detectado: 192.168.80.1 / 192.168.1.1 / 192.168.169.1)
+  static String droneIp = '192.168.80.1';
 
   /// Se true, força uso do IP/porta informados manualmente em SettingsDrawer mesmo se houver gateway DHCP.
   static bool manualEndpointOverride = false;
@@ -88,21 +89,38 @@ class L900ProtocolConfig {
   static const int funcDataLand = 0x02;
   static const int funcDataStop = 0x04;
   static const int funcDataRth = 0x08;
+  static const int funcDataStartFly = 0x10; // 16
+  static const int funcDataHeadlessOn = 0x20; // 32
+  static const int funcDataHeadlessOff = 0x21; // 33
+  static const int funcDataClearStatus = 0x24; // 36
 
   static const int funcPosiUnlock = 0x67; // 103
   static const int funcDataUnlock = 0x00;
+  static const int funcDataLock = 0x01;
 
   static const int funcPosiCalib = 0x66; // 102
+  static const int funcDataCalibAccel = 0x01;
   static const int funcDataCalibCompass = 0x02;
   static const int funcDataCalibGyro = 0x03;
+  static const int funcDataCalibEsc = 0x04;
+
+  static const int funcPosiGpsHold = 0x69; // 105 (`setGpsHold`)
+  static const int funcDataGpsOff = 0x02; // Indoor / Optical Flow
+  static const int funcDataGpsOn = 0x04; // GPS Hold
+
+  static const int funcPosiSpeed = 0x72; // 114 (`setSpeef`)
+  static const int funcDataSpeedLow = 0x01;
+  static const int funcDataSpeedHigh = 0x02;
 
   /// Monta pacote binário de 11 bytes IDÊNTICO a `ProtocolOfGPS.packagingRocker()`:
   /// [0x46, 0x48, 0x3C, 0x6A, 0x04, 0x00, pitch, roll, throttle, yaw, checksum]
+  /// Quando `rxId` (`rxID0..3` de `0x64`) estiver disponível, aplica o hash exato de `getChecksum()`.
   static List<int> buildFhRockerPacket({
     required int roll,
     required int pitch,
     required int throttle,
     required int yaw,
+    List<int>? rxId,
   }) {
     final pkt = <int>[
       fhHeader0,
@@ -117,13 +135,17 @@ class L900ProtocolConfig {
       yaw & 0xFF, // channel4
       0x00,
     ];
-    pkt[10] = _fhXorChecksum(pkt, 3, 7);
+    pkt[10] = _fhChecksum(pkt, 3, 7, rxId: rxId);
     return pkt;
   }
 
   /// Monta pacote binário de 8 bytes IDÊNTICO a `ProtocolOfGPS.packageGpsSMessage()`:
   /// [0x46, 0x48, 0x3C, funcPosi, 0x01, 0x00, funcData, checksum]
-  static List<int> buildFhCommandPacket(int funcPosi, int funcData) {
+  static List<int> buildFhCommandPacket(
+    int funcPosi,
+    int funcData, {
+    List<int>? rxId,
+  }) {
     final pkt = <int>[
       fhHeader0,
       fhHeader1,
@@ -134,7 +156,12 @@ class L900ProtocolConfig {
       funcData & 0xFF,
       0x00,
     ];
-    pkt[7] = _fhXorChecksum(pkt, 3, 4);
+    pkt[7] = _fhChecksum(
+      pkt,
+      3,
+      4,
+      rxId: (funcPosi & 0xFF) == funcPosiInitGps ? null : rxId,
+    );
     return pkt;
   }
 
@@ -227,12 +254,28 @@ class L900ProtocolConfig {
     return pkt;
   }
 
-  static int _fhXorChecksum(List<int> buf, int offset, int length) {
+  static int _fhChecksum(
+    List<int> buf,
+    int offset,
+    int length, {
+    List<int>? rxId,
+  }) {
     int sum = 0;
+    final hasVerify = rxId != null && rxId.length >= 4 && buf[3] != funcPosiInitGps;
+    final key = hasVerify
+        ? (rxId[0] + rxId[1] - rxId[2] - rxId[3]) & 0xFF
+        : 0;
     for (int i = 0; i < length; i++) {
       sum = (sum ^ (buf[offset + i] & 0xFF)) & 0xFF;
+      if (hasVerify) {
+        sum = (sum ^ key) & 0xFF;
+      }
     }
     return sum;
+  }
+
+  static int _fhXorChecksum(List<int> buf, int offset, int length) {
+    return _fhChecksum(buf, offset, length);
   }
 
   /// Constrói payload JSON exato do protocolo JieLi CTP (`SettingCmd.toString()` / `CmdInfo.toString()`)
@@ -459,10 +502,20 @@ class ParsedDroneTelemetry {
   final int? satellites;
   final double? batteryPercent;
   final double? batteryVoltage;
+  final int? lowVoltageLevel;
+  final bool? gpsModeEnabled;
+  final bool? gpsLocationOk;
+  final int? planeFlagBit0;
+  final int? planeFlagBit1;
+  final String? flightModeLabel;
   final bool? isMotorsArmed;
   final bool? isRthActive;
   final bool? isLanding;
   final bool? headlessMode;
+  final List<int>? rxIdBytes;
+  final List<DroneEventMessage> events;
+  final bool rcPhotoTrigger;
+  final bool? rcVideoRecordingState;
   final String? sourceTag;
 
   const ParsedDroneTelemetry({
@@ -479,32 +532,48 @@ class ParsedDroneTelemetry {
     this.satellites,
     this.batteryPercent,
     this.batteryVoltage,
+    this.lowVoltageLevel,
+    this.gpsModeEnabled,
+    this.gpsLocationOk,
+    this.planeFlagBit0,
+    this.planeFlagBit1,
+    this.flightModeLabel,
     this.isMotorsArmed,
     this.isRthActive,
     this.isLanding,
     this.headlessMode,
+    this.rxIdBytes,
+    this.events = const [],
+    this.rcPhotoTrigger = false,
+    this.rcVideoRecordingState,
     this.sourceTag,
   });
 }
 
-/// Parser resiliente de telemetria real para:
-/// 1) `FH>` / `FH` (`ProtocolOfGPS.setPlaneData`) em variações de 14 a 64+ bytes
-/// 2) Frames binários `0x66 ... 0x99`
+/// Parser exato do protocolo RxDrone 1.0.34 (`ProtocolOfGPS` + `unpackRXData`):
+/// 1) `FH>` (`0x46 0x48 0x3E`): suporta múltiplos frames concatenados no mesmo datagrama,
+///    `0x64` (`rxID0..3`), `0x65` (telemetria 30B+), `0x66` (calibração/status RC), `0xA0` (foto/vídeo RC)
+/// 2) Frames binários `0x66 ... 0x99` (S2X / Fullhan)
 /// 3) Respostas `CTP:` (`BAT_STATUS`, `SD_STATUS`, `GPS_INFO`, etc.)
 class L900TelemetryParser {
   static ParsedDroneTelemetry parseUdp(Uint8List data) {
     if (data.length < 4) return const ParsedDroneTelemetry();
 
     // 1. Procura cabeçalho "FH>" (0x46 0x48 0x3E) ou "FH" em qualquer offset inicial curto
-    for (int base = 0; base <= math.min(8, data.length - 14); base++) {
+    //    e separa TODOS os frames concatenados (como `HDGPSManualCtrlActivity.unpackRXData`).
+    for (int base = 0; base <= math.min(8, data.length - 8); base++) {
       if (data[base] == 0x46 && data[base + 1] == 0x48) {
-        final slice = base == 0 ? data : data.sublist(base);
-        return _parseFhPacket(slice);
+        return _parseConcatenatedFhStream(
+          base == 0 ? data : Uint8List.sublistView(data, base),
+        );
       }
     }
 
     // 2. Frame binário 0x66 .. 0x99 com checksum XOR (S2X / Fullhan / WiFi-UAV)
-    if (data.length >= 8 && data.length <= 24 && data[0] == 0x66 && data.last == 0x99) {
+    if (data.length >= 8 &&
+        data.length <= 24 &&
+        data[0] == 0x66 &&
+        data.last == 0x99) {
       int xorSum = 0;
       for (int i = 1; i < data.length - 2; i++) {
         xorSum = (xorSum ^ data[i]) & 0xFF;
@@ -537,112 +606,103 @@ class L900TelemetryParser {
         final parsed = parseCtpMessage(msg);
         if (parsed.hasUpdate) return parsed;
       }
-      return const ParsedDroneTelemetry(hasUpdate: true, sourceTag: 'JieLi UDP CTP');
+      return const ParsedDroneTelemetry(
+          hasUpdate: true, sourceTag: 'JieLi UDP CTP');
     }
 
     return const ParsedDroneTelemetry();
   }
 
-  static ParsedDroneTelemetry _parseFhPacket(Uint8List data) {
-    if (data.length < 14) return const ParsedDroneTelemetry();
-    final bd = ByteData.sublistView(data);
-    final cmd = data[3];
+  static ParsedDroneTelemetry _parseConcatenatedFhStream(Uint8List stream) {
+    if (stream.length < 8) return const ParsedDroneTelemetry();
 
-    // Alguns pacotes curtos FH> trazem só status/ack ou bateria compacta
+    bool hasUpdate = false;
     double? altMeters;
     double? distMeters;
+    double? hSpeed;
+    double? vSpeed;
+    double? lat;
+    double? lng;
+    double? rollDeg;
+    double? pitchDeg;
+    double? yawDeg;
     int? sats;
     double? battPct;
     double? volt;
-    double? lat;
-    double? lng;
-    double? hSpeed;
-    double? vSpeed;
-    double? yawDeg;
+    int? lowVtg;
+    bool? gpsMode;
+    bool? gpsLocOk;
+    int? flagBit0;
+    int? flagBit1;
+    String? modeLabel;
     bool? armed;
     bool? rth;
     bool? landing;
     bool? headless;
+    List<int>? rxIdBytes;
+    final events = <DroneEventMessage>[];
+    bool rcPhoto = false;
+    bool? rcRecState;
+    String? sourceTag;
 
-    // Layout clássico RxDrone ProtocolOfGPS (>= 27 bytes):
-    // [0..2]="FH>" | [3]=cmd | [4..5]=len | [6..7]=alt(dm, int16 LE) | [8..9]=dist(dm, uint16 LE)
-    // [12] & 0x1F = sats | [14..17]/[18..21] ou [16..19]/[20..23] = GPS lat/lng | [26]=batt(0..100)
-    if (data.length >= 14) {
-      final rawAlt = bd.getInt16(6, Endian.little);
-      final candAlt = rawAlt / 10.0;
-      if (candAlt >= -50.0 && candAlt <= 800.0) {
-        altMeters = candAlt;
+    int pos = 0;
+    while (pos + 8 <= stream.length) {
+      if (stream[pos] != 0x46 || stream[pos + 1] != 0x48) {
+        final nextFh = _findNextFh(stream, pos + 1);
+        if (nextFh < 0) break;
+        pos = nextFh;
+        continue;
       }
 
-      final rawDist = bd.getUint16(8, Endian.little);
-      final candDist = rawDist / 10.0;
-      if (candDist >= 0.0 && candDist <= 5000.0) {
-        distMeters = candDist;
+      final payloadLen = stream[pos + 4] | (stream[pos + 5] << 8);
+      final expectedLen = 7 + payloadLen;
+      final int frameLen;
+      if (payloadLen >= 1 &&
+          payloadLen <= 512 &&
+          pos + expectedLen <= stream.length) {
+        frameLen = expectedLen;
+      } else if (pos == 0) {
+        frameLen = stream.length;
+      } else {
+        break;
       }
 
-      final candSats = data[12] & 0x1F;
-      if (candSats <= 32) {
-        sats = candSats;
+      final frame = Uint8List.sublistView(stream, pos, pos + frameLen);
+      final parsed = _parseSingleFhPacket(frame);
+      if (parsed.hasUpdate) {
+        hasUpdate = true;
+        altMeters = parsed.altitudeMeters ?? altMeters;
+        distMeters = parsed.distanceToHomeMeters ?? distMeters;
+        hSpeed = parsed.horizontalSpeedMs ?? hSpeed;
+        vSpeed = parsed.verticalSpeedMs ?? vSpeed;
+        lat = parsed.latitude ?? lat;
+        lng = parsed.longitude ?? lng;
+        rollDeg = parsed.rollDeg ?? rollDeg;
+        pitchDeg = parsed.pitchDeg ?? pitchDeg;
+        yawDeg = parsed.yawDeg ?? yawDeg;
+        sats = parsed.satellites ?? sats;
+        battPct = parsed.batteryPercent ?? battPct;
+        volt = parsed.batteryVoltage ?? volt;
+        lowVtg = parsed.lowVoltageLevel ?? lowVtg;
+        gpsMode = parsed.gpsModeEnabled ?? gpsMode;
+        gpsLocOk = parsed.gpsLocationOk ?? gpsLocOk;
+        flagBit0 = parsed.planeFlagBit0 ?? flagBit0;
+        flagBit1 = parsed.planeFlagBit1 ?? flagBit1;
+        modeLabel = parsed.flightModeLabel ?? modeLabel;
+        armed = parsed.isMotorsArmed ?? armed;
+        rth = parsed.isRthActive ?? rth;
+        landing = parsed.isLanding ?? landing;
+        headless = parsed.headlessMode ?? headless;
+        rxIdBytes = parsed.rxIdBytes ?? rxIdBytes;
+        if (parsed.events.isNotEmpty) events.addAll(parsed.events);
+        if (parsed.rcPhotoTrigger) rcPhoto = true;
+        rcRecState = parsed.rcVideoRecordingState ?? rcRecState;
+        sourceTag = parsed.sourceTag ?? sourceTag;
       }
+      pos += frameLen;
     }
 
-    // Verifica bateria no byte 26 (RxDrone padrão) ou fallback em byte 13/25 se <= 100
-    if (data.length > 26 && data[26] <= 100) {
-      battPct = data[26].toDouble();
-    } else if (data.length > 25 && data[25] <= 100 && data[25] > 0) {
-      battPct = data[25].toDouble();
-    } else if (data.length > 13 && data[13] <= 100 && cmd != 0x6A) {
-      battPct = data[13].toDouble();
-    }
-    if (battPct != null) {
-      volt = _estimate2SVoltage(battPct);
-    }
-
-    // Extrai coordenadas GPS se presentes em int32 LE (micrograus * 1e7) nos offsets padrão
-    for (final latOff in [14, 16, 18]) {
-      final lngOff = latOff + 4;
-      if (data.length >= lngOff + 4) {
-        final rawLat = bd.getInt32(latOff, Endian.little) / 1e7;
-        final rawLng = bd.getInt32(lngOff, Endian.little) / 1e7;
-        if (rawLat.abs() > 0.01 &&
-            rawLat.abs() <= 85.0 &&
-            rawLng.abs() > 0.01 &&
-            rawLng.abs() <= 180.0) {
-          lat = rawLat;
-          lng = rawLng;
-          break;
-        }
-      }
-    }
-
-    // Extrai velocidades e yaw se presentes em pacotes estendidos >= 34 bytes
-    if (data.length >= 32) {
-      final rawHSpd = bd.getInt16(27, Endian.little) / 10.0;
-      if (rawHSpd.abs() <= 35.0) hSpeed = rawHSpd.abs();
-      final rawVSpd = bd.getInt16(29, Endian.little) / 10.0;
-      if (rawVSpd.abs() <= 20.0) vSpeed = rawVSpd;
-    }
-    if (data.length >= 34) {
-      final rawYaw = bd.getInt16(32, Endian.little) / 10.0;
-      if (rawYaw >= -360.0 && rawYaw <= 360.0) {
-        yawDeg = ((rawYaw % 360) + 360) % 360;
-      }
-    }
-
-    // Flags de status de voo (bytes 10..11 ou inferência física)
-    if (data.length > 11) {
-      final stFlags = data[10];
-      final modeFlags = data[11];
-      if ((stFlags & 0x01) != 0 || (altMeters != null && altMeters >= 0.4)) {
-        armed = true;
-      } else if ((stFlags & 0x01) == 0 && (altMeters != null && altMeters < 0.25)) {
-        armed = false;
-      }
-      if ((modeFlags & 0x08) != 0 || (stFlags & 0x08) != 0) rth = true;
-      if ((modeFlags & 0x02) != 0) landing = true;
-      if ((modeFlags & 0x10) != 0) headless = true;
-    }
-
+    if (!hasUpdate) return const ParsedDroneTelemetry();
     return ParsedDroneTelemetry(
       hasUpdate: true,
       altitudeMeters: altMeters,
@@ -651,16 +711,395 @@ class L900TelemetryParser {
       verticalSpeedMs: vSpeed,
       latitude: lat,
       longitude: lng,
+      rollDeg: rollDeg,
+      pitchDeg: pitchDeg,
       yawDeg: yawDeg,
       satellites: sats,
       batteryPercent: battPct,
       batteryVoltage: volt,
+      lowVoltageLevel: lowVtg,
+      gpsModeEnabled: gpsMode,
+      gpsLocationOk: gpsLocOk,
+      planeFlagBit0: flagBit0,
+      planeFlagBit1: flagBit1,
+      flightModeLabel: modeLabel,
       isMotorsArmed: armed,
       isRthActive: rth,
       isLanding: landing,
       headlessMode: headless,
-      sourceTag: 'RxDrone FH> (${data.length}B)',
+      rxIdBytes: rxIdBytes,
+      events: events,
+      rcPhotoTrigger: rcPhoto,
+      rcVideoRecordingState: rcRecState,
+      sourceTag: sourceTag,
     );
+  }
+
+  static int _findNextFh(Uint8List data, int start) {
+    for (int i = start; i + 7 < data.length; i++) {
+      if (data[i] == 0x46 && data[i + 1] == 0x48) return i;
+    }
+    return -1;
+  }
+
+  static ParsedDroneTelemetry _parseSingleFhPacket(Uint8List data) {
+    if (data.length < 8) return const ParsedDroneTelemetry();
+    final cmd = data[3];
+
+    // 0x64 (100): Resposta initGpsInfo -> versão + rxID0..3 em data[14..17] quando len == 16
+    if (cmd == funcPosiInitGps) {
+      List<int>? rxId;
+      if (data.length >= 18 && data[4] == 16) {
+        rxId = List<int>.unmodifiable(data.sublist(14, 18));
+      }
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        rxIdBytes: rxId,
+        sourceTag: 'RxDrone FH> 0x64 (${data.length}B)',
+      );
+    }
+
+    // 0x66 (102): Eventos de calibração & status do controle/drone (`handleMessage`)
+    if (cmd == funcPosiCalib) {
+      final evt = _decodeFhStatusEvent(data[6]);
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        events: evt == null ? const [] : [evt],
+        sourceTag: 'RxDrone FH> 0x66(0x${data[6].toRadixString(16)})',
+      );
+    }
+
+    // 0xA0 (160): Disparo de foto / vídeo pelo botão do rádio controle físico
+    if (cmd == 0xA0) {
+      final code = data[6];
+      if (code == 1) {
+        return ParsedDroneTelemetry(
+          hasUpdate: true,
+          rcPhotoTrigger: true,
+          events: [
+            DroneEventMessage(
+              code: 'rc_photo',
+              title: 'Foto disparada pelo controle remoto',
+              severity: DroneEventSeverity.info,
+            ),
+          ],
+          sourceTag: 'RxDrone FH> 0xA0 photo',
+        );
+      }
+      if (code == 2 || code == 4) {
+        final rec = code == 2;
+        return ParsedDroneTelemetry(
+          hasUpdate: true,
+          rcVideoRecordingState: rec,
+          events: [
+            DroneEventMessage(
+              code: rec ? 'rc_rec_start' : 'rc_rec_stop',
+              title: rec
+                  ? 'Gravação iniciada pelo controle remoto'
+                  : 'Gravação parada pelo controle remoto',
+              severity:
+                  rec ? DroneEventSeverity.warning : DroneEventSeverity.info,
+            ),
+          ],
+          sourceTag: 'RxDrone FH> 0xA0 video=$rec',
+        );
+      }
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        sourceTag: 'RxDrone FH> 0xA0($code)',
+      );
+    }
+
+    // 0x65 (101): Telemetria principal `ProtocolOfGPS.setPlaneData` (>= 30 bytes)
+    if (cmd == funcPosiRequestGps && data.length >= 30) {
+      final bd = ByteData.sublistView(data);
+
+      // [6..7] Roll, [8..9] Pitch, [10..11] Yaw (uint16 LE em décimos de grau)
+      final rawRoll = bd.getUint16(6, Endian.little);
+      final rollDeg =
+          rawRoll <= 1800 ? rawRoll / 10.0 : -(0xFFFF - rawRoll) / 10.0;
+      final rawPitch = bd.getUint16(8, Endian.little);
+      final pitchDeg =
+          rawPitch <= 1800 ? rawPitch / 10.0 : -(0xFFFF - rawPitch) / 10.0;
+      final rawYaw = bd.getUint16(10, Endian.little);
+      final yawDeg = rawYaw <= 1800
+          ? ((360.0 - rawYaw / 10.0) % 360.0)
+          : (((0xFFFF - rawYaw) / 10.0) % 360.0);
+
+      // [12] Flags do drone: bits 0..3 = armamento/RTH/failsafe, bits 4..7 = modo GPS/Indoor/TakeOff/...
+      final flagBit0 = data[12] & 0x0F;
+      final flagBit1 = (data[12] >> 4) & 0x0F;
+
+      // [13..14] Distância (uint16 LE / 10), [15] Vel H (/ 10), [16..17] Altitude (int16 LE / 10), [18] Vel V (/ 10)
+      final distMeters = bd.getUint16(13, Endian.little) / 10.0;
+      final hSpeed = (data[15] & 0xFF) / 10.0;
+      final altMeters = bd.getInt16(16, Endian.little) / 10.0;
+      final vSpeed = data[18].toSigned(8) / 10.0;
+
+      // [19] Satélites (bits 0..5) + IsLowVtg1 (0x40) + IsLowVtg2 (0x80)
+      final sats = data[19] & 0x3F;
+      final lowVtg = (data[19] & 0x80) != 0
+          ? 2
+          : ((data[19] & 0x40) != 0 ? 1 : 0);
+
+      // [20] gpsFine (bit 0 = 0x01) + planeGpsFine (bit 6 = 0x40)
+      final gpsLocationOk = (data[20] & 0x01) != 0;
+      final planeGpsFine = (data[20] & 0x40) != 0;
+
+      // [21..24] Latitude (int32 LE / 1e7), [25..28] Longitude (int32 LE / 1e7)
+      double? lat;
+      double? lng;
+      final rawLat = bd.getInt32(21, Endian.little) / 1e7;
+      final rawLng = bd.getInt32(25, Endian.little) / 1e7;
+      if ((rawLat.abs() > 0.0001 || rawLng.abs() > 0.0001) &&
+          rawLat.abs() <= 90.0 &&
+          rawLng.abs() <= 180.0) {
+        lat = rawLat;
+        lng = rawLng;
+      }
+
+      // [29] Bateria real do drone `planeBatVal` (0..100%)
+      double? battPct;
+      double? volt;
+      if (data[29] <= 100) {
+        battPct = data[29].toDouble();
+        volt = _estimate2SVoltage(battPct);
+      }
+
+      // Modo GPS vs Indoor:
+      // `planeFlagBit1 == 8` -> 'Indoor' (GPS desligado no controle/app)
+      // `planeFlagBit1 == 1/4/5/6/7` -> GPS ativo
+      bool? gpsModeEnabled;
+      if (flagBit1 == 8) {
+        gpsModeEnabled = false;
+      } else if (flagBit1 == 1 ||
+          flagBit1 == 4 ||
+          flagBit1 == 5 ||
+          flagBit1 == 6 ||
+          flagBit1 == 7) {
+        gpsModeEnabled = true;
+      } else if (flagBit1 == 0) {
+        gpsModeEnabled = gpsLocationOk || planeGpsFine || sats >= 7;
+      }
+
+      final modeLabel = switch (flagBit1) {
+        1 => 'GPS',
+        2 => 'Decolando',
+        3 => 'Pousando',
+        4 => 'RTH',
+        5 => 'Follow',
+        6 => 'Waypoint',
+        7 => 'Órbita',
+        8 => 'Indoor',
+        _ => '',
+      };
+
+      bool? armed;
+      if (flagBit0 == 1 || flagBit0 == 2 || flagBit1 == 2) {
+        armed = true;
+      } else if (flagBit0 == 0 && altMeters < 0.35) {
+        armed = false;
+      }
+
+      final rth =
+          flagBit1 == 4 || flagBit0 == 4 || flagBit0 == 5 || flagBit0 == 6;
+      final landing = flagBit1 == 3 || flagBit0 == 7;
+
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        altitudeMeters:
+            (altMeters >= -50.0 && altMeters <= 800.0) ? altMeters : null,
+        distanceToHomeMeters:
+            (distMeters >= 0.0 && distMeters <= 5000.0) ? distMeters : null,
+        horizontalSpeedMs: hSpeed <= 40.0 ? hSpeed : null,
+        verticalSpeedMs: vSpeed.abs() <= 25.0 ? vSpeed : null,
+        latitude: lat,
+        longitude: lng,
+        rollDeg: rollDeg,
+        pitchDeg: pitchDeg,
+        yawDeg: ((yawDeg % 360.0) + 360.0) % 360.0,
+        satellites: sats,
+        batteryPercent: battPct,
+        batteryVoltage: volt,
+        lowVoltageLevel: lowVtg,
+        gpsModeEnabled: gpsModeEnabled,
+        gpsLocationOk: gpsLocationOk || planeGpsFine,
+        planeFlagBit0: flagBit0,
+        planeFlagBit1: flagBit1,
+        flightModeLabel: modeLabel,
+        isMotorsArmed: armed,
+        isRthActive: rth,
+        isLanding: landing,
+        sourceTag:
+            'RxDrone FH> 0x65 (${data.length}B bat=${data[29]}% sat=$sats mode=$modeLabel)',
+      );
+    }
+
+    // Fallback para variantes curtas FH> (14..29B) caso um clone não envie 30B completo
+    if (data.length >= 14) {
+      final bd = ByteData.sublistView(data);
+      final candAlt = bd.getInt16(6, Endian.little) / 10.0;
+      final candDist = bd.getUint16(8, Endian.little) / 10.0;
+      return ParsedDroneTelemetry(
+        hasUpdate: true,
+        altitudeMeters:
+            (candAlt >= -50.0 && candAlt <= 800.0) ? candAlt : null,
+        distanceToHomeMeters:
+            (candDist >= 0.0 && candDist <= 5000.0) ? candDist : null,
+        sourceTag: 'RxDrone FH> short cmd=0x${cmd.toRadixString(16)} (${data.length}B)',
+      );
+    }
+
+    return ParsedDroneTelemetry(
+      hasUpdate: true,
+      sourceTag: 'RxDrone FH> cmd=0x${cmd.toRadixString(16)} (${data.length}B)',
+    );
+  }
+
+  static DroneEventMessage? _decodeFhStatusEvent(int code) {
+    switch (code) {
+      case 0x10:
+        return DroneEventMessage(
+          code: 'cal_accel_start',
+          title: 'Iniciando calibração do acelerômetro...',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x11:
+        return DroneEventMessage(
+          code: 'cal_accel_ok',
+          title: 'Acelerômetro calibrado com sucesso!',
+          severity: DroneEventSeverity.success,
+        );
+      case 0x12:
+        return DroneEventMessage(
+          code: 'cal_accel_fail',
+          title: 'Falha na calibração do acelerômetro',
+          severity: DroneEventSeverity.error,
+        );
+      case 0x20:
+      case 0x25:
+        return DroneEventMessage(
+          code: 'cal_compass_horiz',
+          title: 'Calibração da bússola: gire o drone na horizontal (360°)',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x23:
+      case 0x24:
+      case 0x26:
+        return DroneEventMessage(
+          code: 'cal_compass_vert',
+          title: 'Horizontal OK! Gire o drone na vertical (nariz p/ baixo)',
+          severity: DroneEventSeverity.warning,
+        );
+      case 0x21:
+        return DroneEventMessage(
+          code: 'cal_compass_ok',
+          title: 'Bússola calibrada com sucesso!',
+          severity: DroneEventSeverity.success,
+        );
+      case 0x22:
+        return DroneEventMessage(
+          code: 'cal_compass_fail',
+          title: 'Falha na calibração da bússola',
+          severity: DroneEventSeverity.error,
+        );
+      case 0x30:
+        return DroneEventMessage(
+          code: 'cal_gyro_start',
+          title: 'Iniciando calibração do giroscópio...',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x31:
+        return DroneEventMessage(
+          code: 'cal_gyro_ok',
+          title: 'Giroscópio calibrado com sucesso!',
+          severity: DroneEventSeverity.success,
+        );
+      case 0x32:
+        return DroneEventMessage(
+          code: 'cal_gyro_fail',
+          title: 'Falha na calibração do giroscópio',
+          severity: DroneEventSeverity.error,
+        );
+      case 0x40:
+        return DroneEventMessage(
+          code: 'cal_esc_start',
+          title: 'Iniciando calibração ESC...',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x81:
+        return DroneEventMessage(
+          code: 'stop_emergency',
+          title: 'Parada de emergência acionada pelo drone!',
+          severity: DroneEventSeverity.error,
+        );
+      case 0x82:
+        return DroneEventMessage(
+          code: 'land_nogps',
+          title: 'Pouso iniciado (sem sinal GPS)',
+          severity: DroneEventSeverity.warning,
+        );
+      case 0x83:
+        return DroneEventMessage(
+          code: 'land_gps',
+          title: 'Pouso iniciado (GPS ativo)',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x84:
+        return DroneEventMessage(
+          code: 'stick_lock',
+          title: 'Motores travados pelos sticks do controle',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x85:
+        return DroneEventMessage(
+          code: 'idle_stop',
+          title: 'Motores desligados por inatividade',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x87:
+        return DroneEventMessage(
+          code: 'tilt_stop',
+          title: 'Proteção de inclinação acionada — motores parados',
+          severity: DroneEventSeverity.error,
+        );
+      case 0x88:
+      case 0x89:
+        return DroneEventMessage(
+          code: 'app_stop',
+          title: 'Motores parados por comando do App',
+          severity: DroneEventSeverity.warning,
+        );
+      case 0x8A:
+      case 0x8B:
+        return DroneEventMessage(
+          code: 'rtl_land',
+          title: 'Pouso RTH acionado!',
+          severity: DroneEventSeverity.warning,
+        );
+      case 0x91:
+      case 0x92:
+        return DroneEventMessage(
+          code: 'app_land',
+          title: 'Pouso automático iniciado',
+          severity: DroneEventSeverity.info,
+        );
+      case 0x93:
+        return DroneEventMessage(
+          code: 'low_bat_land',
+          title: 'Pouso automático por bateria baixa!',
+          severity: DroneEventSeverity.error,
+        );
+      case 0x94:
+      case 0x95:
+        return DroneEventMessage(
+          code: 'failsafe_land',
+          title: 'Pouso de segurança por perda de sinal!',
+          severity: DroneEventSeverity.error,
+        );
+      default:
+        return null;
+    }
   }
 
   static ParsedDroneTelemetry parseCtpMessage(JieLiCtpMessage msg) {

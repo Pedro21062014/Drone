@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -38,6 +39,10 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
   String _videoResLabel = '1080P';
   int _videoFps = 60;
 
+  StreamSubscription<DroneEventMessage>? _eventSub;
+  DroneEventMessage? _activeEvent;
+  Timer? _eventBannerTimer;
+
   static const _hudShadow = [
     Shadow(blurRadius: 5, color: Colors.black87, offset: Offset(0, 1)),
   ];
@@ -50,10 +55,23 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
       DeviceOrientation.landscapeRight,
     ]);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _eventSub = context.read<DroneController>().eventStream.listen((evt) {
+        if (!mounted) return;
+        _eventBannerTimer?.cancel();
+        setState(() => _activeEvent = evt);
+        _eventBannerTimer = Timer(const Duration(milliseconds: 3600), () {
+          if (mounted) setState(() => _activeEvent = null);
+        });
+      });
+    });
   }
 
   @override
   void dispose() {
+    _eventSub?.cancel();
+    _eventBannerTimer?.cancel();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.landscapeLeft,
@@ -67,23 +85,29 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
       case DroneFlightState.disconnected:
         return 'Disconnected';
       case DroneFlightState.readyToFly:
-        return t.satellites >= 7 ? 'Takeoff permitted' : 'No GPS • Ready';
+        if (!t.gpsModeEnabled) return 'Indoor (Sem GPS) • Pronto';
+        if (t.gpsLocationOk || t.satellites >= 7) {
+          return 'GPS OK • Pronto p/ Voar';
+        }
+        return 'Buscando GPS (${t.satellites}) • Pronto';
       case DroneFlightState.takingOff:
-        return 'Taking off';
+        return 'Decolando';
       case DroneFlightState.inFlight:
-        return 'In flight';
+        return t.flightModeLabel.isNotEmpty
+            ? 'Em voo (${t.flightModeLabel})'
+            : (t.gpsModeEnabled ? 'Em voo (GPS)' : 'Em voo (Indoor)');
       case DroneFlightState.rthActive:
-        return 'Returning Home';
+        return 'Retornando ao Home';
       case DroneFlightState.landing:
-        return 'Landing';
+        return 'Pousando';
       case DroneFlightState.orbitActive:
-        return 'POI Orbit';
+        return 'Órbita POI';
       case DroneFlightState.followMeActive:
-        return 'ActiveTrack / Follow';
+        return 'Follow Me';
       case DroneFlightState.waypointsActive:
         return 'Waypoints';
       case DroneFlightState.emergencyStopped:
-        return 'Emergency Stop';
+        return 'Parada de Emergência';
     }
   }
 
@@ -264,20 +288,58 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
 
                       const SizedBox(width: 12),
 
-                      // Satélites GPS
-                      Icon(
-                        Icons.satellite_alt,
-                        size: 15,
-                        color: t.satellites >= 7 ? Colors.white : DjiTheme.djiRed,
-                      ),
-                      const SizedBox(width: 3),
-                      Text(
-                        '${t.satellites}',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          shadows: _hudShadow,
+                      // Modo GPS vs Indoor + Satélites GPS (toque para alternar)
+                      GestureDetector(
+                        onTap: () => ctrl.setGpsMode(!t.gpsModeEnabled),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 7, vertical: 2.5),
+                          decoration: BoxDecoration(
+                            color: !t.gpsModeEnabled
+                                ? DjiTheme.djiYellow.withValues(alpha: 0.22)
+                                : ((t.gpsLocationOk || t.satellites >= 7)
+                                    ? DjiTheme.djiGreen.withValues(alpha: 0.20)
+                                    : Colors.black38),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: !t.gpsModeEnabled
+                                  ? DjiTheme.djiYellow
+                                  : ((t.gpsLocationOk || t.satellites >= 7)
+                                      ? DjiTheme.djiGreen
+                                      : Colors.white38),
+                              width: 1,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                t.gpsModeEnabled
+                                    ? Icons.satellite_alt
+                                    : Icons.gps_off,
+                                size: 13,
+                                color: !t.gpsModeEnabled
+                                    ? DjiTheme.djiYellow
+                                    : ((t.gpsLocationOk || t.satellites >= 7)
+                                        ? DjiTheme.djiGreen
+                                        : Colors.white70),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                t.gpsModeEnabled
+                                    ? 'GPS ${t.satellites}'
+                                    : 'INDOOR (${t.satellites})',
+                                style: TextStyle(
+                                  color: !t.gpsModeEnabled
+                                      ? DjiTheme.djiYellow
+                                      : Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  shadows: _hudShadow,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
 
@@ -306,8 +368,88 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             ),
           ),
 
-          // 4. ALERTA AMARELO (No limite de alcance)
-          if (battSnap.alertLevel == SmartBatteryAlertLevel.yellowWarning)
+          // 4. NOTIFICAÇÕES DE EVENTOS DO CONTROLE / DRONE + ALERTA DE BATERIA
+          if (_activeEvent != null)
+            Positioned(
+              top: 52,
+              left: 60,
+              right: 60,
+              child: Center(
+                child: GestureDetector(
+                  onTap: () => setState(() => _activeEvent = null),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: switch (_activeEvent!.severity) {
+                        DroneEventSeverity.success =>
+                          const Color(0xEB102E1C),
+                        DroneEventSeverity.warning =>
+                          const Color(0xEB332606),
+                        DroneEventSeverity.error =>
+                          const Color(0xEB3B1014),
+                        DroneEventSeverity.info =>
+                          const Color(0xEB131A26),
+                      },
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: switch (_activeEvent!.severity) {
+                          DroneEventSeverity.success => DjiTheme.djiGreen,
+                          DroneEventSeverity.warning => DjiTheme.djiYellow,
+                          DroneEventSeverity.error => DjiTheme.djiRed,
+                          DroneEventSeverity.info => DjiTheme.primaryBlue,
+                        },
+                        width: 1.4,
+                      ),
+                      boxShadow: const [
+                        BoxShadow(
+                          color: Colors.black54,
+                          blurRadius: 10,
+                          offset: Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          switch (_activeEvent!.severity) {
+                            DroneEventSeverity.success =>
+                              Icons.check_circle_outline,
+                            DroneEventSeverity.warning =>
+                              Icons.warning_amber_rounded,
+                            DroneEventSeverity.error => Icons.error_outline,
+                            DroneEventSeverity.info => Icons.info_outline,
+                          },
+                          size: 16,
+                          color: switch (_activeEvent!.severity) {
+                            DroneEventSeverity.success => DjiTheme.djiGreen,
+                            DroneEventSeverity.warning => DjiTheme.djiYellow,
+                            DroneEventSeverity.error => DjiTheme.djiRed,
+                            DroneEventSeverity.info => DjiTheme.primaryBlue,
+                          },
+                        ),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text(
+                            _activeEvent!.title,
+                            textAlign: TextAlign.center,
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 2,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            )
+          else if (battSnap.alertLevel == SmartBatteryAlertLevel.yellowWarning)
             Positioned(
               top: 52,
               left: 0,

@@ -19,14 +19,16 @@ class DroneController extends ChangeNotifier {
   final SmartBatteryRTHManager _batteryManager = SmartBatteryRTHManager();
   final StorageManager _storage = StorageManager();
 
-  DroneProtocolAdapter _adapter = SimulatorDroneAdapter();
-  DroneConnectionMode _connectionMode = DroneConnectionMode.simulator;
+  DroneProtocolAdapter _adapter = L900UdpAdapter();
+  DroneConnectionMode _connectionMode = DroneConnectionMode.wifiL900;
   FlightSettings _settings = const FlightSettings();
   DroneTelemetry _telemetry = const DroneTelemetry();
   SmartBatteryRthSnapshot _batterySnapshot = const SmartBatteryRthSnapshot();
 
+  final _eventController = StreamController<DroneEventMessage>.broadcast();
   StreamSubscription<DroneTelemetry>? _telemetrySub;
   StreamSubscription<Uint8List>? _videoSub;
+  StreamSubscription<DroneEventMessage>? _eventSub;
   StreamSubscription<L900LinkDiagnostics>? _diagSub;
   Timer? _controlLoopTimer;
   Timer? _rthCountdownTimer;
@@ -73,6 +75,7 @@ class DroneController extends ChangeNotifier {
   FlightSettings get settings => _settings;
   DroneTelemetry get telemetry => _telemetry;
   SmartBatteryRthSnapshot get batterySnapshot => _batterySnapshot;
+  Stream<DroneEventMessage> get eventStream => _eventController.stream;
   Uint8List? get latestVideoFrame => _latestVideoFrame;
   L900LinkDiagnostics get diagnostics => _diagnostics;
   int get autoRthCountdownSec => _autoRthCountdownSec;
@@ -159,6 +162,7 @@ class DroneController extends ChangeNotifier {
     await disconnect();
     await _telemetrySub?.cancel();
     await _videoSub?.cancel();
+    await _eventSub?.cancel();
     await _diagSub?.cancel();
     _adapter.dispose();
 
@@ -174,11 +178,13 @@ class DroneController extends ChangeNotifier {
   Future<bool> connect() async {
     await _telemetrySub?.cancel();
     await _videoSub?.cancel();
+    await _eventSub?.cancel();
     await _diagSub?.cancel();
     _latestVideoFrame = null;
 
     _telemetrySub = _adapter.telemetryStream.listen(_onTelemetry);
     _videoSub = _adapter.videoFrameStream.listen(_onVideoFrame);
+    _eventSub = _adapter.eventStream.listen(_onAdapterEvent);
 
     if (_adapter is L900UdpAdapter) {
       final udp = _adapter as L900UdpAdapter;
@@ -228,6 +234,19 @@ class DroneController extends ChangeNotifier {
     await _saveFlightLogIfNeeded();
     await _adapter.disconnect();
     notifyListeners();
+  }
+
+  void _onAdapterEvent(DroneEventMessage evt) {
+    if (!_eventController.isClosed) {
+      _eventController.add(evt);
+    }
+    if (evt.code == 'rc_photo') {
+      unawaited(_capturePhotoLocal(sendToDrone: false));
+    } else if (evt.code == 'rc_rec_start' && !_isRecordingLocal) {
+      unawaited(toggleRecording(sendToDrone: false));
+    } else if (evt.code == 'rc_rec_stop' && _isRecordingLocal) {
+      unawaited(toggleRecording(sendToDrone: false));
+    }
   }
 
   void _onVideoFrame(Uint8List frame) {
@@ -365,6 +384,7 @@ class DroneController extends ChangeNotifier {
   Future<void> cancelRth() => _adapter.cancelRth();
   Future<void> emergencyStop() => _adapter.emergencyStop();
   Future<void> setHeadless(bool v) => _adapter.setHeadless(v);
+  Future<void> setGpsMode(bool enabled) => _adapter.setGpsMode(enabled);
   Future<void> calibrateGyro() => _adapter.calibrateGyro();
   Future<void> calibrateCompass() => _adapter.calibrateCompass();
 
@@ -448,8 +468,12 @@ class DroneController extends ChangeNotifier {
   Future<void> pauseWaypointsMission() => _adapter.pauseWaypoints();
 
   // Câmera & Álbum (gravação real de quadros da câmera em disco)
-  Future<void> capturePhoto() async {
-    await _adapter.capturePhoto();
+  Future<void> capturePhoto() => _capturePhotoLocal(sendToDrone: true);
+
+  Future<void> _capturePhotoLocal({required bool sendToDrone}) async {
+    if (sendToDrone) {
+      await _adapter.capturePhoto();
+    }
     final id = DateTime.now().millisecondsSinceEpoch.toString();
 
     Uint8List? bytesToSave = _latestVideoFrame;
@@ -479,9 +503,11 @@ class DroneController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> toggleRecording() async {
+  Future<void> toggleRecording({bool sendToDrone = true}) async {
     final starting = !_isRecordingLocal;
-    await _adapter.toggleVideoRecording(starting);
+    if (sendToDrone) {
+      await _adapter.toggleVideoRecording(starting);
+    }
 
     if (starting) {
       final id = DateTime.now().millisecondsSinceEpoch.toString();
@@ -598,7 +624,9 @@ class DroneController extends ChangeNotifier {
     _recordingTimer?.cancel();
     _telemetrySub?.cancel();
     _videoSub?.cancel();
+    _eventSub?.cancel();
     _diagSub?.cancel();
+    _eventController.close();
     _adapter.dispose();
     super.dispose();
   }

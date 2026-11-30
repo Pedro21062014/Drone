@@ -32,7 +32,12 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
   @override
   void initState() {
     super.initState();
-    _ipCtrl = TextEditingController(text: L900ProtocolConfig.droneIp);
+    final liveIp = widget.controller.diagnostics.droneIp;
+    final initialIp = (!L900ProtocolConfig.manualEndpointOverride &&
+            liveIp.isNotEmpty)
+        ? liveIp
+        : L900ProtocolConfig.droneIp;
+    _ipCtrl = TextEditingController(text: initialIp);
     _portCtrl = TextEditingController(
       text: L900ProtocolConfig.controlUdpPort.toString(),
     );
@@ -565,13 +570,18 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
             OutlinedButton(
               onPressed: () async {
                 L900ProtocolConfig.manualEndpointOverride = false;
+                L900ProtocolConfig.controlUdpPort = 3456;
                 await widget.controller.setConnectionMode(
                   DroneConnectionMode.wifiL900,
                   forceReconnect: true,
                 );
                 await widget.controller.connect();
                 if (mounted) {
-                  _ipCtrl.text = L900ProtocolConfig.droneIp;
+                  final detected = widget.controller.diagnostics.droneIp;
+                  _ipCtrl.text = detected.isNotEmpty
+                      ? detected
+                      : L900ProtocolConfig.droneIp;
+                  _portCtrl.text = '3456';
                 }
               },
               child: const Text('Auto Wi-Fi',
@@ -605,7 +615,7 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
         ListTile(
           contentPadding: EdgeInsets.zero,
           title: Text('App Version', style: TextStyle(fontSize: 12.5)),
-          trailing: Text('SkyFly L900 v1.1.0',
+          trailing: Text('SkyFly L900 v1.0.13',
               style: TextStyle(color: Colors.white60, fontSize: 12)),
         ),
         ListTile(

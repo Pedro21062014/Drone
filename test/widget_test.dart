@@ -5,6 +5,7 @@ import 'dart:ui';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:skyfly_l900/core/managers/drone_controller.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
 import 'package:skyfly_l900/core/managers/storage_manager.dart';
 import 'package:skyfly_l900/core/models/drone_telemetry.dart';
@@ -124,31 +125,87 @@ void main() {
     expect(tel.batteryPercent, 84.0);
   });
 
-  test('L900TelemetryParser decodifica pacote FH> GPS completo e frame 0x66', () {
-    final pkt = Uint8List(34);
-    pkt[0] = 0x46;
-    pkt[1] = 0x48;
-    pkt[2] = 0x3E;
-    pkt[3] = 0x01;
-    final bd = ByteData.sublistView(pkt);
-    bd.setInt16(6, 155, Endian.little); // 15.5 m altitude
-    bd.setUint16(8, 420, Endian.little); // 42.0 m distance
-    pkt[10] = 0x01; // armed
-    pkt[12] = 14; // 14 sats
-    bd.setInt32(16, (-23.55052 * 1e7).round(), Endian.little);
-    bd.setInt32(20, (-46.63331 * 1e7).round(), Endian.little);
-    pkt[26] = 77; // 77% bateria
+  test('L900TelemetryParser decodifica protocolo exato RxDrone FH> (0x64, 0x65, 0x66, 0xA0) e S2X', () {
+    // 1) Resposta 0x64 com rxID0..3 e checksum verificado em pacote 11B (0x6A)
+    final initReply = Uint8List(23);
+    initReply[0] = 0x46;
+    initReply[1] = 0x48;
+    initReply[2] = 0x3E;
+    initReply[3] = 0x64;
+    initReply[4] = 16;
+    initReply[5] = 0;
+    initReply.setRange(14, 18, [0x11, 0x22, 0x05, 0x03]); // key = (0x11+0x22-0x05-0x03) = 0x2B
+    final initParsed = L900TelemetryParser.parseUdp(initReply);
+    expect(initParsed.rxIdBytes, [0x11, 0x22, 0x05, 0x03]);
 
-    final tel = L900TelemetryParser.parseUdp(pkt);
+    final verifiedRocker = L900ProtocolConfig.buildFhRockerPacket(
+      roll: 0x80,
+      pitch: 0x80,
+      throttle: 0x80,
+      yaw: 0x80,
+      rxId: initParsed.rxIdBytes,
+    );
+    // Count=7 (ímpar), portanto key 0x2B faz XOR 7 vezes = XOR 0x2B sobre 0x6E -> 0x45
+    expect(verifiedRocker[10], 0x6E ^ 0x2B);
+
+    // 2) Telemetria 0x65 (37B, payloadLen=30 -> frameLen=37) + evento 0x66 concatenado
+    final pkt65 = Uint8List(37);
+    pkt65[0] = 0x46;
+    pkt65[1] = 0x48;
+    pkt65[2] = 0x3E;
+    pkt65[3] = 0x65;
+    pkt65[4] = 30;
+    pkt65[5] = 0;
+    final bd = ByteData.sublistView(pkt65);
+    bd.setUint16(6, 25, Endian.little); // roll +2.5°
+    bd.setUint16(8, 65526, Endian.little); // pitch ~(0xffff-65526)/10 = -0.9°
+    bd.setUint16(10, 900, Endian.little); // yaw = 360 - 90 = 270°
+    pkt65[12] = (1 << 4) | 2; // flagBit1=1 (GPS), flagBit0=2 (Armed in flight)
+    bd.setUint16(13, 420, Endian.little); // 42.0 m distance
+    pkt65[15] = 35; // 3.5 m/s H
+    bd.setInt16(16, 155, Endian.little); // 15.5 m altitude
+    pkt65[18] = 12; // +1.2 m/s V
+    pkt65[19] = 14 | 0x40; // 14 sats + IsLowVtg1
+    pkt65[20] = 0x41; // gpsFine + planeGpsFine
+    bd.setInt32(21, (-23.55052 * 1e7).round(), Endian.little);
+    bd.setInt32(25, (-46.63331 * 1e7).round(), Endian.little);
+    pkt65[29] = 77; // 77% bateria exata (planeBatVal)
+
+    final pkt66 = Uint8List.fromList([0x46, 0x48, 0x3E, 0x66, 0x01, 0x00, 0x23, 0x00]);
+    final pktA0 = Uint8List.fromList([0x46, 0x48, 0x3E, 0xA0, 0x01, 0x00, 0x01, 0x00]);
+    final multi = Uint8List.fromList([...pkt65, ...pkt66, ...pktA0]);
+
+    final tel = L900TelemetryParser.parseUdp(multi);
     expect(tel.hasUpdate, isTrue);
     expect(tel.altitudeMeters, closeTo(15.5, 0.01));
     expect(tel.distanceToHomeMeters, closeTo(42.0, 0.01));
+    expect(tel.horizontalSpeedMs, closeTo(3.5, 0.01));
+    expect(tel.verticalSpeedMs, closeTo(1.2, 0.01));
     expect(tel.satellites, 14);
+    expect(tel.lowVoltageLevel, 1);
     expect(tel.batteryPercent, 77.0);
+    expect(tel.gpsModeEnabled, isTrue);
+    expect(tel.gpsLocationOk, isTrue);
+    expect(tel.flightModeLabel, 'GPS');
     expect(tel.isMotorsArmed, isTrue);
+    expect(tel.yawDeg, closeTo(270.0, 0.1));
     expect(tel.latitude!, closeTo(-23.55052, 0.0001));
     expect(tel.longitude!, closeTo(-46.63331, 0.0001));
+    expect(tel.rcPhotoTrigger, isTrue);
+    expect(tel.events.map((e) => e.code), containsAll(['cal_compass_vert', 'rc_photo']));
 
+    // 3) Toggle Indoor (GPS OFF): flagBit1 = 8
+    final indoorPkt = Uint8List.fromList(pkt65);
+    indoorPkt[12] = (8 << 4) | 0; // flagBit1=8 (Indoor), flagBit0=0 (locked)
+    ByteData.sublistView(indoorPkt).setInt16(16, 0, Endian.little);
+    indoorPkt[29] = 64;
+    final indoorTel = L900TelemetryParser.parseUdp(indoorPkt);
+    expect(indoorTel.gpsModeEnabled, isFalse);
+    expect(indoorTel.flightModeLabel, 'Indoor');
+    expect(indoorTel.batteryPercent, 64.0);
+    expect(indoorTel.isMotorsArmed, isFalse);
+
+    // 4) Frame S2X 0x66 .. 0x99
     final s2xAck = Uint8List.fromList([
       0x66,
       0x81,
@@ -529,7 +586,7 @@ void main() {
     decoder.dispose();
   });
 
-  testWidgets('HomeScreen renderiza em tela larga landscape 850x390 sem overflow', (tester) async {
+  testWidgets('HomeScreen renderiza em tela larga landscape 850x390 sem overflow e padrão Auto Wi-Fi', (tester) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(850, 390);
     tester.view.devicePixelRatio = 1.0;
@@ -538,5 +595,11 @@ void main() {
     await tester.pumpWidget(const SkyFlyApp());
     expect(find.text('GO FLY'), findsOneWidget);
     expect(find.text('LYZRC L900 PRO'), findsOneWidget);
+    expect(find.text('L900 Auto Wi-Fi 5G (Toque p/ Sim)'), findsOneWidget);
+
+    final ctrl = DroneController();
+    expect(ctrl.connectionMode, DroneConnectionMode.wifiL900);
+    expect(L900ProtocolConfig.droneIp, '192.168.80.1');
+    ctrl.dispose();
   });
 }

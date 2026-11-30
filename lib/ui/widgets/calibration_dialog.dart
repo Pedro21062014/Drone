@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../core/managers/drone_controller.dart';
+import '../../core/models/drone_telemetry.dart';
 import '../../core/theme/dji_theme.dart';
 
 class CompassCalibrationDialog extends StatefulWidget {
@@ -13,6 +15,43 @@ class CompassCalibrationDialog extends StatefulWidget {
 
 class _CompassCalibrationDialogState extends State<CompassCalibrationDialog> {
   int _step = 0;
+  String? _liveStatus;
+  bool _failed = false;
+  StreamSubscription<DroneEventMessage>? _sub;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = widget.controller.eventStream.listen((evt) {
+      if (!mounted) return;
+      if (evt.code == 'cal_compass_horiz') {
+        setState(() {
+          _step = 0;
+          _failed = false;
+          _liveStatus = evt.title;
+        });
+      } else if (evt.code == 'cal_compass_vert') {
+        setState(() {
+          _step = 1;
+          _failed = false;
+          _liveStatus = evt.title;
+        });
+      } else if (evt.code == 'cal_compass_ok') {
+        Navigator.pop(context);
+      } else if (evt.code == 'cal_compass_fail') {
+        setState(() {
+          _failed = true;
+          _liveStatus = evt.title;
+        });
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -23,17 +62,23 @@ class _CompassCalibrationDialogState extends State<CompassCalibrationDialog> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Icon(
-            _step == 0 ? Icons.rotate_right : Icons.screen_rotation,
-            color: DjiTheme.primaryBlue,
+            _failed
+                ? Icons.error_outline
+                : (_step == 0 ? Icons.rotate_right : Icons.screen_rotation),
+            color: _failed ? DjiTheme.djiRed : DjiTheme.primaryBlue,
             size: 56,
           ),
           const SizedBox(height: 12),
           Text(
-            _step == 0
-                ? 'Passo 1/2: Segure o drone na horizontal e gire 360° lentamente até os LEDs piscarem rápido.'
-                : 'Passo 2/2: Aponte o nariz do drone para baixo (vertical) e gire 360° até os LEDs ficarem fixos.',
+            _liveStatus ??
+                (_step == 0
+                    ? 'Passo 1/2: Segure o drone na horizontal e gire 360° lentamente até os LEDs piscarem rápido.'
+                    : 'Passo 2/2: Aponte o nariz do drone para baixo (vertical) e gire 360° até os LEDs ficarem fixos.'),
             textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 13),
+            style: TextStyle(
+              fontSize: 13,
+              color: _failed ? DjiTheme.djiRed : Colors.white,
+            ),
           ),
         ],
       ),
@@ -44,9 +89,12 @@ class _CompassCalibrationDialogState extends State<CompassCalibrationDialog> {
         ),
         ElevatedButton(
           onPressed: () {
-            if (_step == 0) {
+            if (_step == 0 || _failed) {
               widget.controller.calibrateCompass();
-              setState(() => _step = 1);
+              setState(() {
+                _failed = false;
+                _step = 1;
+              });
             } else {
               Navigator.pop(context);
               ScaffoldMessenger.of(context).showSnackBar(
