@@ -615,7 +615,7 @@ class _SettingsDrawerState extends State<SettingsDrawer> {
         ListTile(
           contentPadding: EdgeInsets.zero,
           title: Text('App Version', style: TextStyle(fontSize: 12.5)),
-          trailing: Text('SkyFly L900 v1.0.15',
+          trailing: Text('SkyFly L900 v1.0.16',
               style: TextStyle(color: Colors.white60, fontSize: 12)),
         ),
         ListTile(
