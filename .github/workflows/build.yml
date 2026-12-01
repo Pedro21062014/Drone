@@ -138,8 +138,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ -f release-assets/SkyFly-L900-iOS.ipa ]; then
-            gh release upload "v1.0.${{ github.run_number }}" release-assets/SkyFly-L900-iOS.ipa --clobber
+          ls -la release-assets || true
+          IPA=$(find release-assets -name '*.ipa' -print -quit)
+          if [ -n "$IPA" ]; then
+            gh release upload "v1.0.${{ github.run_number }}" "$IPA" \
+              --repo "${{ github.repository }}" --clobber
+          else
+            echo "::warning::Nenhum .ipa encontrado nos artefatos do job iOS."
           fi
 
       - name: Aviso de IPA ausente
