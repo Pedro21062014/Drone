@@ -1837,7 +1837,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 60));
 
     expect(find.byType(AlbumScreen), findsOneWidget);
-    // Filtro Material (Android) ou barra Liquid Glass (iOS) — ambos expõem os 4 rótulos.
+    // Filtros do Álbum (SegmentedButton Material).
     expect(find.text('Tudo'), findsWidgets);
     expect(find.text('Fotos'), findsWidgets);
     expect(find.text('Vídeos'), findsWidgets);

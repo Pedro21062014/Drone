@@ -6,7 +6,6 @@ import '../../core/models/drone_telemetry.dart';
 import '../../core/protocol/l900_protocol_config.dart';
 import '../../core/theme/dji_theme.dart';
 import '../widgets/alert_settings_sheet.dart';
-import '../widgets/liquid_glass.dart';
 import 'album_screen.dart';
 import 'flight_hud_screen.dart';
 import 'preflight_map_screen.dart';
@@ -382,7 +381,12 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildBottomNavBar(BuildContext context) {
-    final bar = Row(
+    return Container(
+      padding: const EdgeInsets.only(top: 6),
+      decoration: const BoxDecoration(
+        border: Border(top: BorderSide(color: Colors.white12)),
+      ),
+      child: Row(
         children: [
           _BottomTextAction(
             icon: Icons.movie_creation_outlined,
@@ -421,26 +425,7 @@ class _HomeScreenState extends State<HomeScreen> {
             'SkyFly L900',
             style: TextStyle(color: Colors.white30, fontSize: 10),
           ),
-    ],
-    );
-    if (!LiquidGlass.isAvailablePlatform) {
-      return Container(
-        padding: const EdgeInsets.only(top: 6),
-        decoration: const BoxDecoration(
-          border: Border(top: BorderSide(color: Colors.white12)),
-        ),
-        child: bar,
-      );
-    }
-    // iPhone: barra de vidro líquido no rodapé.
-    return Padding(
-      padding: const EdgeInsets.only(top: 4, bottom: 2),
-      child: LiquidGlass(
-        radius: 20,
-        blur: 24,
-        opacity: 0.22,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        child: bar,
+        ],
       ),
     );
   }
