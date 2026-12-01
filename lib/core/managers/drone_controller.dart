@@ -17,6 +17,7 @@ import '../protocol/l900_protocol_config.dart';
 import '../protocol/l900_udp_adapter.dart';
 import '../protocol/simulator_drone_adapter.dart';
 import 'flight_alert_manager.dart';
+import 'follow_activity_log.dart';
 import 'flight_safety_monitor.dart';
 import 'geo_zone_service.dart';
 import 'offline_map_cache_manager.dart';
@@ -29,6 +30,7 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   final StorageManager _storage = StorageManager();
   final FlightAlertManager _alertManager = FlightAlertManager.instance;
   final FlightSafetyMonitor _safetyMonitor = FlightSafetyMonitor();
+  final FollowActivityLog _followLog = FollowActivityLog();
 
   DroneProtocolAdapter _adapter = L900UdpAdapter();
   DroneConnectionMode _connectionMode = DroneConnectionMode.wifiL900;
@@ -143,6 +145,9 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   FlightAlert? get rthPromptAlert => _safetyMonitor.rthPromptAlert;
   double get estimatedWindMs => _lastEstimatedWindMs;
   GeoZoneService get geoZoneService => GeoZoneService.instance;
+  FollowActivityLog get followLog => _followLog;
+  FollowLogEntry? get followCurrent => _followLog.current;
+  String get followStatusText => _followLog.headline;
   bool get isRecordingActive => _isRecordingLocal || _telemetry.isRecording;
   int get activeRecordingSeconds => _activeRecordingSeconds;
   bool get visualFollowActive => _visualFollowActive;
@@ -351,6 +356,7 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     _visualTrackingRunning = false;
     _visualFollowActive = false;
     _visualGuidance = const VisualTrackGuidance();
+    _followLog.clear();
     OfflineMapCacheManager.instance.setDroneWifiOfflineHint(false);
     _adapter = mode == DroneConnectionMode.simulator
         ? SimulatorDroneAdapter()
@@ -545,6 +551,16 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
             _rawStickInput.pitch.abs() > 0.14 ||
             _rawStickInput.roll.abs() > 0.14;
 
+        if (_visualTrackingRunning && pilotOverride) {
+          _recordFollowActivity(
+            guidance: _visualGuidance,
+            targetDist: _visualTrackMode == VisualTrackMode.orbit
+                ? _visualOrbitDistanceMeters
+                : _visualFollowDistanceMeters,
+            orbit: _visualTrackMode == VisualTrackMode.orbit,
+            pilotOverride: true,
+          );
+        }
         if (_visualTrackingRunning && !pilotOverride) {
           final targetDist = _visualTrackMode == VisualTrackMode.orbit
               ? _visualOrbitDistanceMeters
@@ -557,6 +573,12 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
             now: DateTime.now(),
           );
           _visualGuidance = guidance;
+          _recordFollowActivity(
+            guidance: guidance,
+            targetDist: targetDist,
+            orbit: _visualTrackMode == VisualTrackMode.orbit,
+            pilotOverride: false,
+          );
           final g = guidance.command;
           final autoMult = math.max(0.85, mult);
           final adjusted = ControlInput(
@@ -590,6 +612,60 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
         _adapter.sendControl(adjusted);
       },
     );
+  }
+
+  /// Registra no log o que o Follow Me está fazendo e avisa o piloto (banner +
+  /// som curto) quando a AÇÃO muda — ré, seguindo, girando, freando etc.
+  void _recordFollowActivity({
+    required VisualTrackGuidance guidance,
+    required double targetDist,
+    required bool orbit,
+    required bool pilotOverride,
+  }) {
+    final added = _followLog.record(
+      guidance: guidance,
+      targetDistanceMeters: targetDist,
+      now: DateTime.now(),
+      pilotOverride: pilotOverride,
+      orbit: orbit,
+      running: _visualTrackingRunning,
+      simulator: _connectionMode == DroneConnectionMode.simulator,
+    );
+    if (!added) return;
+    final entry = _followLog.current;
+    if (entry == null) return;
+    final critical = entry.kind == FollowActionKind.backingUp ||
+        entry.kind == FollowActionKind.braking;
+    if (!_eventController.isClosed) {
+      _eventController.add(
+        DroneEventMessage(
+          code: 'follow_${entry.kind.name}',
+          title: entry.kind.label,
+          detail: entry.message,
+          severity: critical
+              ? DroneEventSeverity.warning
+              : DroneEventSeverity.info,
+        ),
+      );
+    }
+    unawaited(
+      _alertManager.emit(
+        FlightAlert(
+          id: 'follow_${entry.kind.name}_${entry.at.millisecondsSinceEpoch}',
+          kind: FlightAlertKind.confirmation,
+          severity: critical
+              ? FlightAlertSeverity.caution
+              : FlightAlertSeverity.info,
+          title: 'Follow Me: ${entry.kind.label}',
+          detail: entry.message,
+          emittedAt: entry.at,
+        ),
+        // Só notificação do sistema nos eventos de segurança (ré/freio); os
+        // demais ficam no banner e no log para não virar festival de beeps.
+        systemNotification: critical,
+      ),
+    );
+    _safeNotify();
   }
 
   void updateStickInput(ControlInput input) {

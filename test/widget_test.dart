@@ -11,6 +11,7 @@ import 'package:skyfly_l900/core/managers/drone_controller.dart';
 import 'package:skyfly_l900/core/managers/animated_gif_encoder.dart';
 import 'package:skyfly_l900/core/managers/flight_alert_manager.dart';
 import 'package:skyfly_l900/core/managers/flight_safety_monitor.dart';
+import 'package:skyfly_l900/core/managers/follow_activity_log.dart';
 import 'package:skyfly_l900/core/managers/geo_zone_service.dart';
 import 'package:skyfly_l900/core/managers/offline_map_cache_manager.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
@@ -21,6 +22,7 @@ import 'package:skyfly_l900/core/models/flight_log.dart';
 import 'package:skyfly_l900/core/models/flight_record.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
 import 'package:skyfly_l900/core/models/geo_zone.dart';
+import 'package:skyfly_l900/core/protocol/drone_protocol_adapter.dart';
 import 'package:skyfly_l900/core/protocol/h264_native_decoder.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
 import 'package:skyfly_l900/core/protocol/l900_udp_adapter.dart';
@@ -1275,7 +1277,33 @@ void main() {
     expect(ctrl.visualTrackingRunning, isTrue);
     expect(find.text('Parar'), findsOneWidget);
 
+    // Durante o Follow, o HUD avisa em texto o que o drone está fazendo
+    // (faixa fina + log) e o controller mantém o histórico de ações.
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(
+      find.byWidgetPredicate(
+        (w) => w.runtimeType.toString() == 'FollowStatusStrip',
+      ),
+      findsOneWidget,
+    );
+    // (o control loop roda em tempo real dentro do runAsync)
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(ctrl.followLog.entries, isNotEmpty);
+    expect(ctrl.followStatusText, isNotEmpty);
+
+    // Abre o painel completo do log pelo ícone de lista
+    await tester.tap(find.byIcon(Icons.list_alt).first);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(find.text('Follow Me — o que estou fazendo'), findsOneWidget);
+    expect(find.text('LOG DO SEGUIMENTO'), findsOneWidget);
+    expect(find.textContaining('registros'), findsWidgets);
+
     // Toca em Parar -> retorna ao voo manual normal
+    await tester.tap(find.byIcon(Icons.close).last);
+    await tester.pump(const Duration(milliseconds: 80));
     await tester.tap(find.text('Parar'));
     await tester.pump(const Duration(milliseconds: 80));
     expect(ctrl.visualTrackingRunning, isFalse);
@@ -1995,5 +2023,155 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     ctrl.dispose();
+  });
+
+  test('FollowActivityLog descreve cada ação (ré, seguindo, girando, freando) e registra no log', () {
+    VisualTrackGuidance guide({
+      bool visible = true,
+      bool braking = false,
+      bool backing = false,
+      double yaw = 0.0,
+      double pitch = 0.0,
+      double dist = 4.0,
+      double approach = 0.0,
+    }) =>
+        VisualTrackGuidance(
+          command: ControlInput(pitch: pitch, yaw: yaw),
+          isBraking: braking,
+          isBackingUp: backing,
+          targetVisible: visible,
+          estimatedDistanceMeters: dist,
+          approachSpeedMs: approach,
+        );
+
+    var now = DateTime(2026, 11, 29, 16, 0, 0);
+    final log = FollowActivityLog();
+
+    // 1. Sem alvo
+    log.record(
+      guidance: guide(visible: false),
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(log.current!.kind, FollowActionKind.seekingTarget);
+    expect(log.headline, contains('Não estou vendo o alvo'));
+
+    // 2. Seguindo (avançando)
+    now = now.add(const Duration(seconds: 1));
+    expect(
+      log.record(
+        guidance: guide(pitch: 0.30, dist: 6.2),
+        targetDistanceMeters: 4.0,
+        now: now,
+      ),
+      isTrue,
+    );
+    expect(log.current!.kind, FollowActionKind.following);
+    expect(log.headline, contains('Seguindo a pessoa'));
+
+    // 3. Dando ré (pessoa veio na direção do drone) — evento de segurança
+    now = now.add(const Duration(milliseconds: 400));
+    log.record(
+      guidance: guide(pitch: -0.35, backing: true, dist: 2.8, approach: 1.4),
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(log.current!.kind, FollowActionKind.backingUp);
+    expect(log.current!.kind.isBacking, isTrue);
+    expect(log.headline, contains('DANDO RÉ'));
+    expect(log.headline, contains('2.8 m'));
+
+    // 4. Girando para a direita (mantendo distância)
+    now = now.add(const Duration(milliseconds: 400));
+    log.record(
+      guidance: guide(yaw: 0.35, dist: 4.05),
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(log.current!.kind, FollowActionKind.turningRight);
+    expect(log.headline, contains('DIREITA'));
+
+    // 5. Mantendo (sem pitch/yaw)
+    now = now.add(const Duration(milliseconds: 400));
+    log.record(
+      guidance: guide(dist: 4.0),
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(log.current!.kind, FollowActionKind.holding);
+
+    // 6. Freando (alvo muito perto)
+    now = now.add(const Duration(milliseconds: 400));
+    log.record(
+      guidance: guide(braking: true, pitch: -0.5, dist: 1.1),
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(log.current!.kind, FollowActionKind.braking);
+    expect(log.headline, contains('FREANDO'));
+
+    // 7. Piloto assumiu os sticks
+    now = now.add(const Duration(milliseconds: 400));
+    log.record(
+      guidance: guide(pitch: -0.5, dist: 1.1),
+      targetDistanceMeters: 4.0,
+      now: now,
+      pilotOverride: true,
+    );
+    expect(log.current!.kind, FollowActionKind.pilotOverride);
+
+    // O log guardou cada mudança de ação, em ordem, com horário.
+    final kinds = log.entries.map((e) => e.kind).toList();
+    expect(kinds, contains(FollowActionKind.following));
+    expect(kinds, contains(FollowActionKind.backingUp));
+    expect(kinds, contains(FollowActionKind.turningRight));
+    expect(kinds, contains(FollowActionKind.holding));
+    expect(kinds, contains(FollowActionKind.braking));
+    expect(log.segmentCount, greaterThanOrEqualTo(5));
+    expect(log.entries.first.timeLabel, matches(RegExp(r'^\d{2}:\d{2}:\d{2}$')));
+    expect(log.toPlainText(), contains('RÉ'));
+    expect(log.entries.length, lessThanOrEqualTo(FollowActivityLog.maxEntries));
+  });
+
+  test('FollowActivityLog não polui o log: repete só a cada 3 s e registra ré/freio sempre', () {
+    var now = DateTime(2026, 11, 29, 17, 0, 0);
+    final log = FollowActivityLog();
+    VisualTrackGuidance holding(double d) => VisualTrackGuidance(
+          command: const ControlInput(),
+          targetVisible: true,
+          estimatedDistanceMeters: d,
+        );
+
+    log.record(guidance: holding(4.0), targetDistanceMeters: 4.0, now: now);
+    final afterFirst = log.entries.length;
+
+    // 10 ciclos de 200 ms (< 3 s) mantendo a mesma ação e distância.
+    for (int i = 0; i < 10; i++) {
+      now = now.add(const Duration(milliseconds: 200));
+      log.record(guidance: holding(4.0), targetDistanceMeters: 4.0, now: now);
+    }
+    expect(log.entries.length, afterFirst);
+
+    // Caso o piloto faça o drone fechar para 3.0 m (ação continua "MANTENDO",
+    // mas a distância mudou), o heartbeat de 3 s registra a nova distância.
+    now = now.add(const Duration(seconds: 2));
+    log.record(guidance: holding(3.0), targetDistanceMeters: 4.0, now: now);
+    expect(log.entries.length, afterFirst + 1);
+    expect(log.entries.last.distanceMeters, 3.0);
+
+    // Ré entra SEMPRE, mesmo dentro da janela de 3 s.
+    now = now.add(const Duration(milliseconds: 200));
+    log.record(
+      guidance: VisualTrackGuidance(
+        command: const ControlInput(pitch: -0.3),
+        targetVisible: true,
+        isBackingUp: true,
+        estimatedDistanceMeters: 2.6,
+        approachSpeedMs: 1.2,
+      ),
+      targetDistanceMeters: 4.0,
+      now: now,
+    );
+    expect(log.entries.last.kind, FollowActionKind.backingUp);
   });
 }

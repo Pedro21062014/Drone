@@ -10,6 +10,7 @@ import '../../core/models/flight_settings.dart';
 import '../../core/theme/dji_theme.dart';
 import '../widgets/alert_settings_sheet.dart';
 import '../widgets/flight_alert_banner.dart';
+import '../widgets/follow_activity_panel.dart';
 import '../widgets/minimap_radar_widget.dart';
 import '../widgets/settings_drawer.dart';
 import '../widgets/simulated_camera_feed.dart';
@@ -36,6 +37,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
   bool _showSmartModes = false;
   bool _showProPanel = false;
   bool _showCaptureMenu = false;
+  bool _showFollowLog = false;
   bool _useDownwardCam = false;
   CameraCaptureMode _captureMode = CameraCaptureMode.video;
   String _videoResLabel = '1080P';
@@ -1241,6 +1243,28 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               child: FlightAlertOverlay(compact: true),
             ),
           ),
+
+          // 13b. FOLLOW ME AO VIVO: faixa de status + painel com o log das ações
+          if (ctrl.visualTrackingRunning && !_showFollowLog)
+            Positioned(
+              left: 64,
+              bottom: 122,
+              child: FollowStatusStrip(
+                log: ctrl.followLog,
+                onTap: () => setState(() => _showFollowLog = true),
+              ),
+            ),
+          if (_showFollowLog && (ctrl.visualTrackingRunning || ctrl.followLog.entries.isNotEmpty))
+            Positioned(
+              left: 64,
+              top: 96,
+              child: FollowActivityPanel(
+                log: ctrl.followLog,
+                running: ctrl.visualTrackingRunning,
+                compact: true,
+                onClose: () => setState(() => _showFollowLog = false),
+              ),
+            ),
 
           // 14. PÍLULA DE STATUS GEO + VENTO (rodapé direito)
           Positioned(

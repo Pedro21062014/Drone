@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../../core/managers/drone_controller.dart';
 import '../../core/managers/visual_body_tracker.dart';
 import '../../core/models/drone_telemetry.dart';
+import 'follow_activity_panel.dart';
 import '../../core/theme/dji_theme.dart';
 
 class SmartModesPanel extends StatefulWidget {
@@ -33,7 +34,7 @@ class _SmartModesPanelState extends State<SmartModesPanel> {
 
     return Container(
       width: 325,
-      constraints: const BoxConstraints(maxHeight: 330),
+      constraints: const BoxConstraints(maxHeight: 430),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: DjiTheme.hudGlassStrong,
@@ -138,34 +139,14 @@ class _SmartModesPanelState extends State<SmartModesPanel> {
               divisions: 13,
               onChanged: ctrl.setVisualFollowDistance,
             ),
-            // Status ao vivo do Follow Me: centralizando / seguindo / dando ré
-            if (isRunning)
+            // Painel ao vivo: o que o drone está fazendo + log de cada ação
+            if (isRunning || ctrl.followLog.entries.isNotEmpty)
               Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Row(
-                  children: [
-                    Icon(
-                      ctrl.visualGuidance.isBackingUp
-                          ? Icons.keyboard_return
-                          : (ctrl.visualGuidance.isBraking
-                              ? Icons.front_hand
-                              : Icons.center_focus_strong),
-                      size: 14,
-                      color: ctrl.visualGuidance.isBackingUp
-                          ? DjiTheme.djiYellow
-                          : DjiTheme.djiGreen,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        ctrl.visualGuidance.statusLabel,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            fontSize: 10.5, color: Colors.white70),
-                      ),
-                    ),
-                  ],
+                padding: const EdgeInsets.only(top: 4, bottom: 8),
+                child: FollowActivityPanel(
+                  log: ctrl.followLog,
+                  running: isRunning,
+                  compact: true,
                 ),
               ),
 
