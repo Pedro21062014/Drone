@@ -10,11 +10,15 @@ import '../models/drone_telemetry.dart';
 import '../models/flight_log.dart';
 import '../models/flight_record.dart';
 import '../models/flight_settings.dart';
+import '../models/geo_zone.dart';
 import '../models/waypoint_model.dart';
 import '../protocol/drone_protocol_adapter.dart';
 import '../protocol/l900_protocol_config.dart';
 import '../protocol/l900_udp_adapter.dart';
 import '../protocol/simulator_drone_adapter.dart';
+import 'flight_alert_manager.dart';
+import 'flight_safety_monitor.dart';
+import 'geo_zone_service.dart';
 import 'offline_map_cache_manager.dart';
 import 'smart_battery_rth_manager.dart';
 import 'storage_manager.dart';
@@ -23,6 +27,8 @@ import 'visual_body_tracker.dart';
 class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   final SmartBatteryRTHManager _batteryManager = SmartBatteryRTHManager();
   final StorageManager _storage = StorageManager();
+  final FlightAlertManager _alertManager = FlightAlertManager.instance;
+  final FlightSafetyMonitor _safetyMonitor = FlightSafetyMonitor();
 
   DroneProtocolAdapter _adapter = L900UdpAdapter();
   DroneConnectionMode _connectionMode = DroneConnectionMode.wifiL900;
@@ -105,6 +111,8 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   int _recGpsSamples = 0;
   double _recHomeLat = 0;
   double _recHomeLng = 0;
+  FlightAlert? _lastAlert;
+  double _lastEstimatedWindMs = 0.0;
   String? _activeFlightPath;
   bool _isFinalizingFlightRecord = false;
   int _flushCounter = 0;
@@ -127,6 +135,14 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   L900LinkDiagnostics get diagnostics => _diagnostics;
   int get autoRthCountdownSec => _autoRthCountdownSec;
   bool get isAutoRthCountdownActive => _autoRthCountdownSec > 0;
+  Stream<FlightAlert> get alertStream => _alertManager.stream;
+  FlightAlert? get lastAlert => _lastAlert;
+  bool get insideRestrictedZone => _safetyMonitor.insideZone;
+  GeoZone? get activeZone => _safetyMonitor.activeZone;
+  bool get rthPromptActive => _safetyMonitor.rthPromptActive;
+  FlightAlert? get rthPromptAlert => _safetyMonitor.rthPromptAlert;
+  double get estimatedWindMs => _lastEstimatedWindMs;
+  GeoZoneService get geoZoneService => GeoZoneService.instance;
   bool get isRecordingActive => _isRecordingLocal || _telemetry.isRecording;
   int get activeRecordingSeconds => _activeRecordingSeconds;
   bool get visualFollowActive => _visualFollowActive;
@@ -327,6 +343,8 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     _adapter.dispose();
 
     _connectionMode = mode;
+    _safetyMonitor.reset();
+    _lastAlert = null;
     _latestVideoFrame = null;
     _diagnostics = const L900LinkDiagnostics();
     _bodyTracker.resetAll();
@@ -625,6 +643,8 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
       settings: _settings,
     );
 
+    unawaited(_runSafetyMonitor(t));
+
     if (_batterySnapshot.alertLevel == SmartBatteryAlertLevel.criticalAutoRth &&
         t.flightState != DroneFlightState.rthActive &&
         t.flightState != DroneFlightState.landing &&
@@ -635,6 +655,76 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     notifyListeners();
+  }
+
+  /// Roda o monitor de zonas GEO/vento/bateria e emite avisos sonoros.
+  /// Nunca aciona RTH automaticamente: apenas pede confirmação ao piloto.
+  Future<void> _runSafetyMonitor(DroneTelemetry t) async {
+    try {
+      final zones = GeoZoneService.instance;
+      await zones.ensureLoaded();
+      final hasCoords = t.latitude.abs() > 0.0001 || t.longitude.abs() > 0.0001;
+      GeoZone? containing;
+      GeoZone? nearest;
+      double? signedNearest;
+      if (hasCoords) {
+        containing = zones.zoneContaining(t.latitude, t.longitude);
+        nearest = zones.nearestRestrictedZone(t.latitude, t.longitude);
+        signedNearest = zones.signedDistanceToNearestZone(t.latitude, t.longitude);
+      }
+      if (_disposed) return;
+      final eval = _safetyMonitor.evaluate(
+        telemetry: t,
+        settings: _settings,
+        battery: _batterySnapshot,
+        zoneContaining: containing,
+        signedDistanceToZone: signedNearest,
+        nearestZone: nearest,
+        signedDistanceToNearest: signedNearest,
+        isBraking: _visualGuidance.isBraking,
+      );
+      _lastEstimatedWindMs = eval.estimatedWindMs;
+      if (eval.activeZone?.id != _activeAlertZoneId) {
+        _activeAlertZoneId = eval.activeZone?.id;
+      }
+      for (final alert in eval.newAlerts) {
+        _lastAlert = alert;
+        unawaited(_alertManager.emit(alert));
+        if (!_eventController.isClosed) {
+          _eventController.add(
+            DroneEventMessage(
+              code: 'alert_${alert.kind.name}',
+              title: alert.title,
+              detail: alert.detail,
+              severity: alert.severity == FlightAlertSeverity.critical
+                  ? DroneEventSeverity.error
+                  : (alert.severity == FlightAlertSeverity.info
+                      ? DroneEventSeverity.info
+                      : DroneEventSeverity.warning),
+            ),
+          );
+        }
+      }
+      if (eval.newAlerts.isNotEmpty) _safeNotify();
+    } catch (_) {}
+  }
+
+  String? _activeAlertZoneId;
+
+  /// Piloto confirmou o aviso: agora sim o RTH é disparado por ação humana.
+  void confirmRthFromAlert() {
+    _safetyMonitor.clearRthPrompt();
+    _rthCancelledByPilot = false;
+    _autoRthCountdownSec = 0;
+    _rthCountdownTimer?.cancel();
+    triggerRth();
+    _safeNotify();
+  }
+
+  /// Piloto dispensou o aviso de retorno (continua voando por decisão dele).
+  void dismissRthPrompt() {
+    _safetyMonitor.dismissRthPrompt();
+    _safeNotify();
   }
 
   void _startFlightRecordSession() {
@@ -1259,6 +1349,19 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
         .toList();
     await _storage.saveMedia(_mediaItems);
     _safeNotify();
+  }
+
+  /// Exporta a mídia para o app Fotos (iOS) / Galeria (Android).
+  Future<GalleryExportResult> saveMediaToGallery(String id) async {
+    await (_storageInitFuture ?? Future.value());
+    final item = _mediaItems.where((m) => m.id == id).firstOrNull;
+    if (item == null) {
+      return const GalleryExportResult(
+        ok: false,
+        message: 'Mídia não encontrada no álbum.',
+      );
+    }
+    return _storage.exportMediaToGallery(item);
   }
 
   Future<void> deleteMedia(String id) async {

@@ -3,6 +3,7 @@ import CoreMedia
 import CoreML
 import CoreVideo
 import Flutter
+import UserNotifications
 import UIKit
 import VideoToolbox
 import Vision
@@ -91,6 +92,66 @@ import Vision
       default:
         result(FlutterMethodNotImplemented)
       }
+    }
+
+    // Avisos de voo (zona GEO / vento / bateria) — notificação local com som.
+    // IMPORTANTE: o app nunca aciona o retorno sozinho; o alerta apenas pede
+    // que o piloto toque em "Acionar RTH".
+    let alertsChannel = FlutterMethodChannel(
+      name: "com.skyfly.l900/alerts",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    alertsChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "showFlightAlert":
+        let args = call.arguments as? [String: Any] ?? [:]
+        let title = args["title"] as? String ?? "Aviso de voo"
+        let body = args["body"] as? String ?? ""
+        let critical = args["critical"] as? Bool ?? false
+        let askRth = args["askRth"] as? Bool ?? false
+        Self.postFlightAlert(
+          title: title,
+          body: body,
+          critical: critical,
+          askRth: askRth
+        )
+        result(true)
+      case "cancelAlerts":
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private static func postFlightAlert(
+    title: String,
+    body: String,
+    critical: Bool,
+    askRth: Bool
+  ) {
+    let center = UNUserNotificationCenter.current()
+    center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+      guard granted else { return }
+      let content = UNMutableNotificationContent()
+      content.title = title
+      content.body = body
+      content.sound = critical
+        ? UNNotificationSound.defaultCritical
+        : UNNotificationSound.default
+      if #available(iOS 15.0, *) {
+        content.interruptionLevel = critical ? .timeSensitive : .active
+      }
+      content.categoryIdentifier = askRth ? "SKYFLY_RTH" : "SKYFLY_ALERT"
+
+      let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.2, repeats: false)
+      let request = UNNotificationRequest(
+        identifier: "skyfly_alert_\(UUID().uuidString)",
+        content: content,
+        trigger: trigger
+      )
+      center.add(request, withCompletionHandler: nil)
     }
   }
 

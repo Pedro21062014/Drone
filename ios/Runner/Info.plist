@@ -72,7 +72,12 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>SkyFly L900 acessa sua galeria para exibir e exportar fotos e vídeos gravados pelo drone.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>SkyFly L900 salva fotos e vídeos capturados durante o voo na sua galeria.</string>
+	<string>SkyFly L900 salva fotos e vídeos capturados durante o voo na sua galeria (app Fotos).</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+		<string>audio</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

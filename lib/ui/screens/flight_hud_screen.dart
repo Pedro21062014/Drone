@@ -8,6 +8,8 @@ import '../../core/managers/visual_body_tracker.dart';
 import '../../core/models/drone_telemetry.dart';
 import '../../core/models/flight_settings.dart';
 import '../../core/theme/dji_theme.dart';
+import '../widgets/alert_settings_sheet.dart';
+import '../widgets/flight_alert_banner.dart';
 import '../widgets/minimap_radar_widget.dart';
 import '../widgets/settings_drawer.dart';
 import '../widgets/simulated_camera_feed.dart';
@@ -59,6 +61,8 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
       if (!mounted) return;
       _eventSub = context.read<DroneController>().eventStream.listen((evt) {
         if (!mounted) return;
+        // Avisos de segurança (GEO/vento/bateria) têm banner próprio com som.
+        if (evt.code.startsWith('alert_')) return;
         _eventBannerTimer?.cancel();
         setState(() => _activeEvent = evt);
         _eventBannerTimer = Timer(const Duration(milliseconds: 3600), () {
@@ -1225,67 +1229,28 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               onClose: () => setState(() => _showSettings = false),
             ),
 
-          // 13. MODAL DE CONTAGEM REGRESSIVA 5s AUTO-RTH CRÍTICO
-          if (ctrl.isAutoRthCountdownActive)
-            Container(
-              color: Colors.black54,
-              child: Center(
-                child: Container(
-                  width: 340,
-                  padding: const EdgeInsets.all(20),
-                  decoration: BoxDecoration(
-                    color: const Color(0xF0151820),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: DjiTheme.djiRed, width: 1.8),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.battery_alert,
-                          color: DjiTheme.djiRed, size: 38),
-                      const SizedBox(height: 8),
-                      const Text(
-                        'AUTO-RTH POR BATERIA CRÍTICA',
-                        style: TextStyle(
-                            fontWeight: FontWeight.bold, fontSize: 14),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Retornando ao Ponto Home em ${ctrl.autoRthCountdownSec}s...',
-                        style: const TextStyle(
-                            color: DjiTheme.djiYellow,
-                            fontSize: 15,
-                            fontWeight: FontWeight.bold),
-                      ),
-                      const SizedBox(height: 14),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton(
-                              onPressed: ctrl.cancelAutoRthCountdown,
-                              child: const Text('Cancelar'),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: ElevatedButton(
-                              style: ElevatedButton.styleFrom(
-                                  backgroundColor: DjiTheme.djiRed),
-                              onPressed: () {
-                                ctrl.cancelAutoRthCountdown();
-                                ctrl.triggerRth();
-                              },
-                              child: const Text('RTH Agora',
-                                  style: TextStyle(color: Colors.white)),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+          // 13. AVISOS DE SEGURANÇA (GEO / VENTO / BATERIA) COM SOM NO CELULAR
+          Positioned(
+            top: (ctrl.lockedBody != null || ctrl.visualTrackingRunning)
+                ? 96
+                : 54,
+            left: 64,
+            right: 64,
+            child: const IgnorePointer(
+              ignoring: false,
+              child: FlightAlertOverlay(compact: true),
             ),
+          ),
+
+          // 14. PÍLULA DE STATUS GEO + VENTO (rodapé direito)
+          Positioned(
+            right: 12,
+            bottom: 84,
+            child: GestureDetector(
+              onTap: () => AlertSettingsSheet.show(context),
+              child: const GeoZoneStatusPill(),
+            ),
+          ),
                   ],
                 ),
               );

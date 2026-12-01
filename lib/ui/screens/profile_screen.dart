@@ -4,8 +4,10 @@ import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import '../../core/managers/drone_controller.dart';
+import '../../core/managers/geo_zone_service.dart';
 import '../../core/managers/offline_map_cache_manager.dart';
 import '../../core/models/flight_record.dart';
+import '../../core/models/geo_zone.dart';
 import '../../core/theme/dji_theme.dart';
 import 'flight_replay_screen.dart';
 
@@ -19,11 +21,41 @@ class ProfileScreen extends StatefulWidget {
 
 class _ProfileScreenState extends State<ProfileScreen> {
   bool _satellite = true;
+  bool _showGeoZones = false;
+  bool _downloadingZones = false;
 
   @override
   void initState() {
     super.initState();
     OfflineMapCacheManager.instance.ensureInitialized();
+    GeoZoneService.instance.ensureLoaded();
+  }
+
+  Future<void> _downloadGeoZones(LatLng center) async {
+    setState(() => _downloadingZones = true);
+    final res = await GeoZoneService.instance.downloadZones(
+      lat: center.latitude,
+      lng: center.longitude,
+    );
+    if (!mounted) return;
+    setState(() {
+      _downloadingZones = false;
+      _showGeoZones = res.zoneCount > 0;
+    });
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 5),
+          backgroundColor: res.zoneCount > 0
+              ? const Color(0xEB0E2A1C)
+              : const Color(0xEB2A1414),
+          content: Text(
+            res.message,
+            style: const TextStyle(color: Colors.white, fontSize: 12),
+          ),
+        ),
+      );
   }
 
   Future<void> _confirmDeleteRecord(
@@ -57,6 +89,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  static Color _zoneColor(GeoZoneKind kind) {
+    switch (kind) {
+      case GeoZoneKind.restricted:
+        return DjiTheme.djiRed;
+      case GeoZoneKind.authorization:
+        return DjiTheme.primaryBlue;
+      case GeoZoneKind.altitudeLimit:
+        return Colors.orange;
+      case GeoZoneKind.warning:
+        return DjiTheme.djiYellow;
+      case GeoZoneKind.recommended:
+        return DjiTheme.djiGreen;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = context.watch<DroneController>();
@@ -81,6 +128,35 @@ class _ProfileScreenState extends State<ProfileScreen> {
         title: const Text('Perfil, Replay de Voo & Find My Drone',
             style: TextStyle(fontSize: 16)),
         actions: [
+          IconButton(
+            tooltip: 'Baixar zonas GEO gratuitas (OSM + aeródromos)',
+            icon: _downloadingZones
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Badge(
+                    isLabelVisible: GeoZoneService.instance.zones.isNotEmpty,
+                    label: Text('${GeoZoneService.instance.zones.length}',
+                        style: const TextStyle(fontSize: 9)),
+                    child: const Icon(Icons.public),
+                  ),
+            onPressed: _downloadingZones
+                ? null
+                : () => _downloadGeoZones(
+                      ctrl.lastKnownDroneLatLng ??
+                          LatLng(ctrl.telemetry.latitude, ctrl.telemetry.longitude),
+                    ),
+          ),
+          IconButton(
+            tooltip: 'Mostrar zonas GEO no mapa',
+            icon: Icon(
+              _showGeoZones ? Icons.layers : Icons.layers_outlined,
+              color: _showGeoZones ? DjiTheme.primaryBlue : null,
+            ),
+            onPressed: () => setState(() => _showGeoZones = !_showGeoZones),
+          ),
           IconButton(
             tooltip: 'Alternar Satélite / Mapa',
             icon: Icon(_satellite ? Icons.satellite : Icons.map_outlined),
@@ -143,6 +219,21 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         : OfflineMapCacheManager.streetLayerKey,
                   ),
                 ),
+                if (_showGeoZones)
+                  CircleLayer(
+                    circles: GeoZoneService.instance.zones
+                        .map(
+                          (z) => CircleMarker(
+                            point: z.center,
+                            radius: z.radiusMeters,
+                            useRadiusInMeter: true,
+                            color: _zoneColor(z.kind).withValues(alpha: 0.16),
+                            borderColor: _zoneColor(z.kind),
+                            borderStrokeWidth: 1.4,
+                          ),
+                        )
+                        .toList(),
+                  ),
                 MarkerLayer(
                   markers: [
                     Marker(

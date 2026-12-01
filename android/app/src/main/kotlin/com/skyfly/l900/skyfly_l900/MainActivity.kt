@@ -1,6 +1,12 @@
 package com.skyfly.l900.skyfly_l900
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -54,6 +60,7 @@ class MainActivity : FlutterActivity() {
     private val wifiChannelName = "com.skyfly.l900/wifi"
     private val videoChannelName = "com.skyfly.l900/video_decoder"
     private val bodyChannelName = "com.skyfly.l900/body_tracker"
+    private val alertsChannelName = "com.skyfly.l900/alerts"
 
     private var boundNetwork: Network? = null
     private val trackedWifiNetworks: MutableSet<Network> =
@@ -190,6 +197,127 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, alertsChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "showFlightAlert" -> {
+                        val title = call.argument<String>("title") ?: "Aviso de voo"
+                        val body = call.argument<String>("body") ?: ""
+                        val critical = call.argument<Boolean>("critical") ?: false
+                        val askRth = call.argument<Boolean>("askRth") ?: false
+                        showFlightAlert(title, body, critical, askRth)
+                        result.success(true)
+                    }
+                    "cancelAlerts" -> {
+                        try {
+                            notificationManager.cancelAll()
+                        } catch (_: Throwable) {}
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    // ---------------------------------------------------------------------
+    // Avisos de voo (zona GEO / vento / bateria) com som e ação de RTH.
+    // O app NUNCA aciona o retorno sozinho: a notificação só oferece o botão.
+    // ---------------------------------------------------------------------
+    private val alertChannelId = "skyfly_flight_alerts"
+    private val alertChannelNameText = "Alertas de Voo SkyFly"
+    private val notificationManager: NotificationManager by lazy {
+        getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    }
+    private var alertId = 1000
+
+    private fun ensureAlertChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                alertChannelId,
+                alertChannelNameText,
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Zonas GEO, vento forte, bateria para RTH e limites de voo"
+                enableVibration(true)
+                enableLights(true)
+                setSound(
+                    android.provider.Settings.System.DEFAULT_NOTIFICATION_URI,
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
+                        .build(),
+                )
+            }
+            notificationManager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun showFlightAlert(
+        title: String,
+        body: String,
+        critical: Boolean,
+        askRth: Boolean,
+    ) {
+        try {
+            ensureAlertChannel()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                    7012,
+                )
+            }
+
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("skyfly_action", if (askRth) "rth_prompt" else "alert")
+            }
+            val pending = PendingIntent.getActivity(
+                this,
+                alertId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, alertChannelId)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this).setDefaults(Notification.DEFAULT_ALL)
+            }
+
+            builder
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .setPriority(
+                    if (critical) Notification.PRIORITY_MAX else Notification.PRIORITY_HIGH,
+                )
+                .setCategory(
+                    if (critical) Notification.CATEGORY_ALARM else Notification.CATEGORY_STATUS,
+                )
+                .setVibrate(
+                    if (critical) longArrayOf(0, 320, 160, 320, 160, 320)
+                    else longArrayOf(0, 220, 120, 220),
+                )
+
+            if (askRth) {
+                builder.addAction(
+                    Notification.Action.Builder(
+                        android.R.drawable.ic_menu_rotate,
+                        "Acionar RTH",
+                        pending,
+                    ).build(),
+                )
+            }
+
+            notificationManager.notify(alertId++, builder.build())
+        } catch (_: Throwable) {}
     }
 
     private data class RawTarget(

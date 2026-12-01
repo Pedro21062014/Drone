@@ -134,7 +134,14 @@ class OfflineMapCacheManager extends ChangeNotifier {
 
   static const String satelliteUrlTemplate =
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+  /// Mapa padrão (ruas) 100% gratuito e sem chave de API.
+  /// `tile.openstreetmap.org` é o serviço oficial do OpenStreetMap, livre para
+  /// uso moderado (o app usa cache agressivo em disco para não abusar).
   static const String streetUrlTemplate =
+      'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+  /// Fallback de mapa padrão (também sem chave) caso o OSM esteja bloqueado.
+  static const String streetFallbackUrlTemplate =
       'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png';
 
   List<OfflineMapRegion> _regions = [];
@@ -283,6 +290,12 @@ class OfflineMapCacheManager extends ChangeNotifier {
     }
     return tiles;
   }
+
+  static String streetFallbackTileUrl(int z, int x, int y) =>
+      streetFallbackUrlTemplate
+          .replaceAll('{z}', z.toString())
+          .replaceAll('{x}', x.toString())
+          .replaceAll('{y}', y.toString());
 
   static String tileUrl(String layerKey, int z, int x, int y) {
     final tpl = layerKey == streetLayerKey
@@ -775,6 +788,40 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
       return await decode(buffer);
     } catch (_) {
       mgr.reportNetworkFailure();
+      // 3b. Camada de ruas: tenta o provedor gratuito alternativo (CARTO),
+      // também sem chave de API, antes de cair no cache/placeholder.
+      if (key.layerKey == OfflineMapCacheManager.streetLayerKey) {
+        try {
+          final retryUrl = OfflineMapCacheManager.streetFallbackTileUrl(
+            key.z,
+            key.x,
+            key.y,
+          );
+          final retryClient = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+          try {
+            final req = await retryClient.getUrl(Uri.parse(retryUrl));
+            req.headers.set(HttpHeaders.userAgentHeader, 'com.skyfly.l900/1.0.22');
+            final res = await req.close().timeout(const Duration(seconds: 4));
+            if (res.statusCode == HttpStatus.ok) {
+              final bytes = await consolidateHttpClientResponseBytes(res);
+              if (bytes.length > 64) {
+                if (cacheFile != null) {
+                  unawaited(cacheFile.parent
+                      .create(recursive: true)
+                      .then((_) => cacheFile.writeAsBytes(bytes, flush: false))
+                      .catchError((_) => cacheFile));
+                }
+                final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+                return await decode(buffer);
+              }
+            } else {
+              await res.drain<void>();
+            }
+          } finally {
+            retryClient.close(force: true);
+          }
+        } catch (_) {}
+      }
       // 4. Fallback pós-falha de rede: usa zoom pai ou placeholder limpo sem travar mapa
       final fallbackHit = await mgr.lookupCachedTileOrParent(
         key.layerKey,

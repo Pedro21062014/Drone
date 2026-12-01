@@ -8,6 +8,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skyfly_l900/core/managers/drone_controller.dart';
+import 'package:skyfly_l900/core/managers/animated_gif_encoder.dart';
+import 'package:skyfly_l900/core/managers/flight_alert_manager.dart';
+import 'package:skyfly_l900/core/managers/flight_safety_monitor.dart';
+import 'package:skyfly_l900/core/managers/geo_zone_service.dart';
 import 'package:skyfly_l900/core/managers/offline_map_cache_manager.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
 import 'package:skyfly_l900/core/managers/storage_manager.dart';
@@ -16,10 +20,12 @@ import 'package:skyfly_l900/core/models/drone_telemetry.dart';
 import 'package:skyfly_l900/core/models/flight_log.dart';
 import 'package:skyfly_l900/core/models/flight_record.dart';
 import 'package:skyfly_l900/core/models/flight_settings.dart';
+import 'package:skyfly_l900/core/models/geo_zone.dart';
 import 'package:skyfly_l900/core/protocol/h264_native_decoder.dart';
 import 'package:skyfly_l900/core/protocol/l900_protocol_config.dart';
 import 'package:skyfly_l900/core/protocol/l900_udp_adapter.dart';
 import 'package:skyfly_l900/main.dart';
+import 'package:skyfly_l900/ui/screens/album_screen.dart';
 import 'package:skyfly_l900/ui/screens/flight_hud_screen.dart';
 import 'package:skyfly_l900/ui/screens/flight_replay_screen.dart';
 import 'package:skyfly_l900/ui/screens/profile_screen.dart';
@@ -1654,5 +1660,202 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     ctrlView.dispose();
+  });
+
+  test('AnimatedGifEncoder gera GIF89a animado válido para clipes exportados', () {
+    const w = 16, h = 12;
+    final frames = <Uint8List>[];
+    for (int f = 0; f < 3; f++) {
+      final data = Uint8List(w * h * 4);
+      for (int i = 0; i < w * h; i++) {
+        data[i * 4] = (i * 7 + f * 40) % 256;
+        data[i * 4 + 1] = (i * 3) % 256;
+        data[i * 4 + 2] = (f * 80) % 256;
+        data[i * 4 + 3] = 255;
+      }
+      frames.add(data);
+    }
+    final gif = AnimatedGifEncoder.encode(
+      frames: frames,
+      width: w,
+      height: h,
+      delayCentiseconds: 8,
+    );
+    expect(utf8.decode(gif.sublist(0, 6)), 'GIF89a');
+    expect(gif.last, 0x3B); // trailer
+    expect(gif.length, greaterThan(200));
+    // Dimensões no Logical Screen Descriptor (little endian).
+    expect(gif[6] | (gif[7] << 8), w);
+    expect(gif[8] | (gif[9] << 8), h);
+    // Netscape loop + pelo menos 3 blocos de imagem (0x2C).
+    final imageBlocks =
+        List<int>.generate(gif.length, (i) => gif[i]).where((b) => b == 0x2C).length;
+    expect(imageBlocks, greaterThanOrEqualTo(3));
+  });
+
+  test('GeoZone calcula entrada/saída com histerese e distância até a borda', () {
+    final center = GeoZone(
+      id: 'z1',
+      name: 'Aeródromo Teste',
+      kind: GeoZoneKind.restricted,
+      centerLat: -22.0,
+      centerLng: -45.0,
+      radiusMeters: 3000,
+      fetchedAt: DateTime(2026, 1, 1),
+    );
+    expect(center.contains(-22.0, -45.0), isTrue);
+    // ~1 km ao norte: ainda dentro.
+    expect(center.contains(-21.991, -45.0), isTrue);
+    // ~10 km ao norte: fora, com margem positiva.
+    final d = center.distanceToEdgeMeters(-21.91, -45.0);
+    expect(d, greaterThan(1000));
+    final json = center.toJson();
+    final restored = GeoZone.fromJson(json);
+    expect(restored.name, 'Aeródromo Teste');
+    expect(restored.kind, GeoZoneKind.restricted);
+    expect(restored.radiusMeters, 3000);
+  });
+
+  test('FlightSafetyMonitor avisa zona GEO, vento forte e bateria de RTH sem acionar retorno', () {
+    final monitor = FlightSafetyMonitor();
+    const settings = FlightSettings(
+      autoRthAltitudeMeters: 30,
+      rthReturnSpeedMs: 6,
+      criticalBatteryPercent: 20,
+      maxAltitudeMeters: 120,
+      maxDistanceMeters: 500,
+    );
+    final zone = GeoZone(
+      id: 'geo1',
+      name: 'Zona Restrita Teste',
+      kind: GeoZoneKind.restricted,
+      centerLat: -22.0,
+      centerLng: -45.0,
+      radiusMeters: 2000,
+      fetchedAt: DateTime(2026, 1, 1),
+    );
+
+    const telemetryInZone = DroneTelemetry(
+      isConnected: true,
+      isMotorsArmed: true,
+      gpsModeEnabled: true,
+      satellites: 12,
+      altitudeMeters: 25,
+      distanceToHomeMeters: 120,
+      batteryPercent: 74,
+      batteryVoltage: 7.9,
+      latitude: -22.0,
+      longitude: -45.0,
+      pitchDeg: 26.0, // inclinação excessiva => vento forte estimado
+      rollDeg: 4.0,
+      horizontalSpeedMs: 1.0,
+      homeLatitude: -22.01,
+      homeLongitude: -45.0,
+    );
+
+    final eval = monitor.evaluate(
+      telemetry: telemetryInZone,
+      settings: settings,
+      battery: const SmartBatteryRthSnapshot(
+        currentBatteryPercent: 74,
+        currentVoltage: 7.9,
+        requiredRthBatteryPercent: 18,
+        estimatedReturnSeconds: 90,
+        alertLevel: SmartBatteryAlertLevel.normal,
+      ),
+      zoneContaining: zone,
+      signedDistanceToZone: -50,
+      nearestZone: zone,
+      signedDistanceToNearest: -50,
+      now: DateTime(2026, 1, 1, 12),
+    );
+
+    final kinds = eval.newAlerts.map((a) => a.kind).toList();
+    expect(kinds, contains(FlightAlertKind.geofenceEntry));
+    expect(kinds, contains(FlightAlertKind.windStrong));
+    expect(eval.insideRestrictedZone, isTrue);
+    expect(eval.activeZone?.name, 'Zona Restrita Teste');
+    // Nenhuma ação automática: o monitor não muda estado de voo sozinho.
+    expect(monitor.rthPromptActive, isFalse);
+
+    // Bateria só dá para o retorno -> pede confirmação (não aciona nada).
+    final evalRth = monitor.evaluate(
+      telemetry: telemetryInZone.copyWith(batteryPercent: 17, batteryVoltage: 6.95),
+      settings: settings,
+      battery: const SmartBatteryRthSnapshot(
+        currentBatteryPercent: 17,
+        currentVoltage: 6.95,
+        requiredRthBatteryPercent: 18,
+        estimatedReturnSeconds: 100,
+        alertLevel: SmartBatteryAlertLevel.criticalAutoRth,
+      ),
+      zoneContaining: null,
+      signedDistanceToZone: 900,
+      nearestZone: zone,
+      signedDistanceToNearest: 900,
+      now: DateTime(2026, 1, 1, 12, 1),
+    );
+    final rthAlert = evalRth.newAlerts
+        .where((a) => a.kind == FlightAlertKind.rthCritical)
+        .toList();
+    expect(rthAlert, isNotEmpty);
+    expect(rthAlert.first.requiresConfirmation, isTrue);
+    expect(rthAlert.first.actionLabel, 'Acionar RTH');
+    expect(monitor.rthPromptActive, isTrue);
+    monitor.dismissRthPrompt();
+    expect(monitor.rthPromptActive, isFalse);
+  });
+
+  testWidgets('Álbum mostra filtros Tudo/Fotos/Vídeos/Favoritos e botão Salvar em Fotos',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late DroneController ctrl;
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('skyfly_album_');
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmpDir);
+      GeoZoneService.instance.setOverrideRootDirForTest(tmpDir);
+      FlightAlertManager.instance.setOverrideRootDirForTest(tmpDir);
+      ctrl = DroneController(overrideStorageDirForTest: tmpDir);
+      await ctrl.refreshMediaAlbum();
+    });
+    addTearDown(() async {
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      GeoZoneService.instance.setOverrideRootDirForTest(null);
+      FlightAlertManager.instance.setOverrideRootDirForTest(null);
+      await tester.runAsync(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+    });
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrl,
+        child: MaterialApp(key: UniqueKey(), home: const AlbumScreen()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 60));
+
+    expect(find.byType(AlbumScreen), findsOneWidget);
+    // Filtro Material (Android) ou barra Liquid Glass (iOS) — ambos expõem os 4 rótulos.
+    expect(find.text('Tudo'), findsWidgets);
+    expect(find.text('Fotos'), findsWidgets);
+    expect(find.text('Vídeos'), findsWidgets);
+    expect(find.text('Favoritos'), findsWidgets);
+    expect(find.textContaining('toque em'), findsOneWidget);
+
+    // Abre o visualizador da primeira mídia e verifica o botão de download.
+    final grid = find.byType(GridView);
+    if (grid.evaluate().isNotEmpty && ctrl.mediaItems.isNotEmpty) {
+      await tester.tap(find.text(ctrl.mediaItems.first.title));
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.text('Salvar em Fotos'), findsOneWidget);
+      await tester.tap(find.text('Salvar em Fotos'));
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    ctrl.dispose();
   });
 }

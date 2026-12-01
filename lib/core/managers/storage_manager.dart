@@ -1,12 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:gal/gal.dart';
+import 'package:image/image.dart' as img;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/flight_log.dart';
 import '../models/flight_record.dart';
 import '../models/flight_settings.dart';
 import '../protocol/l900_protocol_config.dart';
+import 'animated_gif_encoder.dart';
 
 class StorageManager {
   static const _logsKey = 'skyfly_flight_logs_v1';
@@ -583,6 +586,157 @@ class StorageManager {
     } catch (_) {}
   }
 
+  /// Resultado da exportação para o app Fotos/Fotos do iOS ou galeria Android.
+  Future<GalleryExportResult> exportMediaToGallery(
+    CapturedMediaItem item, {
+    int maxVideoFrames = 240,
+  }) async {
+    try {
+      if (item.filePath == null || item.filePath!.isEmpty) {
+        return const GalleryExportResult(
+          ok: false,
+          message: 'Esta mídia não tem arquivo no aparelho.',
+        );
+      }
+
+      var granted = await Gal.hasPermission();
+      if (!granted) {
+        granted = await Gal.requestPermission();
+      }
+      if (!granted) {
+        return const GalleryExportResult(
+          ok: false,
+          message:
+              'Permissão de Fotos negada. Libere em Ajustes → SkyFly L900 → Fotos.',
+        );
+      }
+
+      if (item.type == MediaType.photo) {
+        final src = File(item.filePath!);
+        if (!await src.exists()) {
+          return const GalleryExportResult(
+            ok: false,
+            message: 'Arquivo da foto não encontrado no aparelho.',
+          );
+        }
+        await Gal.putImage(item.filePath!, album: 'SkyFly L900');
+        return const GalleryExportResult(
+          ok: true,
+          message: 'Foto salva no app Fotos.',
+        );
+      }
+
+      // Vídeo: os clipes do L900 são gravados como sequência de JPEGs.
+      // Remontamos um GIF animado (wave-0..N) e salvamos em Fotos/Galeria —
+      // mesma animação exibida no app, sem depender de ffmpeg/MediaCodec.
+      final dir = Directory(item.filePath!);
+      if (!await dir.exists()) {
+        return const GalleryExportResult(
+          ok: false,
+          message: 'Pasta do vídeo não encontrada no aparelho.',
+        );
+      }
+      final frames = (await dir
+              .list()
+              .where((e) => e is File && e.path.endsWith('.jpg'))
+              .toList())
+          .cast<File>()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      if (frames.isEmpty) {
+        return const GalleryExportResult(
+          ok: false,
+          message: 'O clipe não recebeu quadros da câmera para exportar.',
+        );
+      }
+
+      final gifBytes = await buildAnimatedGifFromClip(item, maxFrames: 90);
+      if (gifBytes != null && gifBytes.isNotEmpty) {
+        final root = await _mediaRootDirOrTemp();
+        final outPath = '${root.path}/skyfly_clip_${item.id}.gif';
+        await File(outPath).writeAsBytes(gifBytes, flush: true);
+        await Gal.putVideo(outPath, album: 'SkyFly L900');
+        return const GalleryExportResult(
+          ok: true,
+          message: 'Clipe salvo em Fotos/Galeria como GIF animado.',
+        );
+      }
+
+      await Gal.putImage(frames.first.path, album: 'SkyFly L900');
+      return const GalleryExportResult(
+        ok: false,
+        message:
+            'Não foi possível montar o clipe animado. A capa do vídeo foi salva em Fotos.',
+      );
+    } catch (e) {
+      return GalleryExportResult(ok: false, message: 'Falha ao salvar: $e');
+    }
+  }
+
+  /// Monta o GIF animado de um clipe (exposto para testes).
+  Future<Uint8List?> buildAnimatedGifFromClip(
+    CapturedMediaItem item, {
+    int maxFrames = 90,
+    int targetWidth = 480,
+  }) async {
+    try {
+      final path = item.filePath;
+      if (path == null || path.isEmpty) return null;
+      final frames = _resolveClipFrames(Directory(path));
+      if (frames.isEmpty) return null;
+
+      final step = frames.length > maxFrames ? (frames.length / maxFrames).ceil() : 1;
+      final decoded = <img.Image>[];
+      for (int i = 0; i < frames.length && decoded.length < maxFrames; i += step) {
+        try {
+          final bytes = await frames[i].readAsBytes();
+          final im = img.decodeJpg(bytes) ?? img.decodeImage(bytes);
+          if (im == null) continue;
+          final w = im.width > targetWidth
+              ? targetWidth
+              : (im.width.isEven ? im.width : im.width - 1);
+          final h = (im.height * (w / im.width)).round();
+          decoded.add(img.copyResize(im, width: w, height: h.isEven ? h : h - 1));
+        } catch (_) {}
+      }
+      if (decoded.isEmpty) return null;
+      final w = decoded.first.width;
+      final h = decoded.first.height;
+
+      final rgbaFrames = <Uint8List>[];
+      for (final im in decoded) {
+        final rgba = im.convert(numChannels: 4);
+        rgbaFrames.add(rgba.getBytes(order: img.ChannelOrder.rgba));
+      }
+      return AnimatedGifEncoder.encode(
+        frames: rgbaFrames,
+        width: w,
+        height: h,
+        delayCentiseconds: 6,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static List<File> _resolveClipFrames(Directory dir) {
+    if (!dir.existsSync()) return const [];
+    final files = dir
+        .listSync()
+        .whereType<File>()
+        .where((f) => f.path.toLowerCase().endsWith('.jpg'))
+        .toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+    return files;
+  }
+
+  Future<Directory> _mediaRootDirOrTemp() async {
+    try {
+      final root = await _ensureMediaRootDir();
+      if (root != null) return root;
+    } catch (_) {}
+    return Directory.systemTemp;
+  }
+
   Future<void> deleteMediaFiles(CapturedMediaItem item) async {
     try {
       final root = await _ensureMediaRootDir();
@@ -632,4 +786,11 @@ class StorageManager {
       await prefs.remove(_learnedEndpointKey);
     } catch (_) {}
   }
+}
+
+class GalleryExportResult {
+  final bool ok;
+  final String message;
+
+  const GalleryExportResult({required this.ok, required this.message});
 }

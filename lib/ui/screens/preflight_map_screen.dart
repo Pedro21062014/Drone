@@ -4,7 +4,10 @@ import 'package:intl/intl.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import '../../core/managers/drone_controller.dart';
+import '../../core/managers/geo_zone_service.dart';
 import '../../core/managers/offline_map_cache_manager.dart';
+import '../../core/models/geo_zone.dart';
+import '../widgets/alert_settings_sheet.dart';
 import '../../core/theme/dji_theme.dart';
 
 /// Mapa Pré-Voo (Fly Spots & Zonas GEO) com localização GPS real do usuário,
@@ -20,14 +23,71 @@ class PreflightMapScreen extends StatefulWidget {
 class _PreflightMapScreenState extends State<PreflightMapScreen> {
   final MapController _mapController = MapController();
   bool _showGeoZones = true;
-  bool _satellite = true;
+  bool _satellite = false; // padrão: mapa (grátis, sem chave). Satélite é opcional
   bool _locating = false;
+  bool _autoZonesChecked = false;
 
   @override
   void initState() {
     super.initState();
     OfflineMapCacheManager.instance.ensureInitialized();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _centerOnUserGps());
+    GeoZoneService.instance.ensureLoaded();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await _centerOnUserGps();
+      await _autoDownloadZonesIfNeeded();
+    });
+  }
+
+  /// Baixa as zonas GEO automaticamente na primeira abertura (dados livres).
+  Future<void> _autoDownloadZonesIfNeeded() async {
+    if (_autoZonesChecked) return;
+    _autoZonesChecked = true;
+    final svc = GeoZoneService.instance;
+    if (svc.zones.isNotEmpty || svc.isLoading) return;
+    final center = context.read<DroneController>().userLocation;
+    if (center == null) return;
+    if (!mounted) return;
+    await _downloadZones(center, silent: true);
+  }
+
+  Future<void> _downloadZones(LatLng center, {bool silent = false}) async {
+    final svc = GeoZoneService.instance;
+    final result = await svc.downloadZones(
+      lat: center.latitude,
+      lng: center.longitude,
+    );
+    if (!mounted) return;
+    if (!silent || result.zoneCount == 0) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 5),
+            backgroundColor: result.zoneCount > 0
+                ? const Color(0xEB0E2A1C)
+                : const Color(0xEB2A1414),
+            content: Text(
+              result.message,
+              style: const TextStyle(color: Colors.white, fontSize: 12),
+            ),
+          ),
+        );
+    }
+  }
+
+  static Color _zoneColor(GeoZoneKind kind) {
+    switch (kind) {
+      case GeoZoneKind.restricted:
+        return DjiTheme.djiRed;
+      case GeoZoneKind.authorization:
+        return DjiTheme.primaryBlue;
+      case GeoZoneKind.altitudeLimit:
+        return Colors.orange;
+      case GeoZoneKind.warning:
+        return DjiTheme.djiYellow;
+      case GeoZoneKind.recommended:
+        return DjiTheme.djiGreen;
+    }
   }
 
   Future<void> _centerOnUserGps() async {
@@ -111,6 +171,31 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
                 },
               ),
               IconButton(
+                tooltip: 'Baixar / atualizar zonas GEO (grátis, sem API)',
+                icon: GeoZoneService.instance.isLoading
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Badge(
+                        isLabelVisible:
+                            GeoZoneService.instance.zones.isNotEmpty,
+                        label: Text('${GeoZoneService.instance.zones.length}',
+                            style: const TextStyle(fontSize: 9)),
+                        child: const Icon(Icons.public),
+                      ),
+                onPressed: GeoZoneService.instance.isLoading
+                    ? null
+                    : () {
+                        LatLng target = center;
+                        try {
+                          target = _mapController.camera.center;
+                        } catch (_) {}
+                        _downloadZones(target);
+                      },
+              ),
+              IconButton(
                 tooltip: 'Alternar Satélite / Mapa',
                 icon: Icon(
                   _satellite ? Icons.satellite : Icons.map_outlined,
@@ -136,6 +221,11 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
                       )
                     : const Icon(Icons.my_location),
                 onPressed: _centerOnUserGps,
+              ),
+              IconButton(
+                tooltip: 'Configurar avisos de voo (som)',
+                icon: const Icon(Icons.notifications_active_outlined),
+                onPressed: () => AlertSettingsSheet.show(context),
               ),
               IconButton(
                 tooltip: 'Legenda de Zonas',
@@ -167,29 +257,54 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
                           : OfflineMapCacheManager.streetLayerKey,
                     ),
                   ),
-                  if (_showGeoZones)
+                  if (_showGeoZones) ...[
+                    if (GeoZoneService.instance.zones.any((z) => z.isPolygon))
+                      PolygonLayer(
+                        polygons: GeoZoneService.instance.zones
+                            .where((z) => z.isPolygon)
+                            .map(
+                              (z) => Polygon(
+                                points: z.polygonPoints,
+                                color: _zoneColor(z.kind).withValues(alpha: 0.14),
+                                borderColor: _zoneColor(z.kind),
+                                borderStrokeWidth: 1.6,
+                              ),
+                            )
+                            .toList(),
+                      ),
                     CircleLayer(
                       circles: [
                         CircleMarker(
                           point: center,
                           radius: 450,
                           useRadiusInMeter: true,
-                          color: DjiTheme.djiGreen.withValues(alpha: 0.18),
+                          color: DjiTheme.djiGreen.withValues(alpha: 0.14),
                           borderColor: DjiTheme.djiGreen,
                           borderStrokeWidth: 2,
+                        ),
+                        ...GeoZoneService.instance.zones.map(
+                          (z) => CircleMarker(
+                            point: z.center,
+                            radius: z.radiusMeters,
+                            useRadiusInMeter: true,
+                            color: _zoneColor(z.kind).withValues(alpha: 0.13),
+                            borderColor: _zoneColor(z.kind),
+                            borderStrokeWidth: 1.6,
+                          ),
                         ),
                         ...regions.map(
                           (r) => CircleMarker(
                             point: LatLng(r.centerLat, r.centerLng),
                             radius: r.radiusMeters,
                             useRadiusInMeter: true,
-                            color: DjiTheme.primaryBlue.withValues(alpha: 0.10),
+                            color: DjiTheme.primaryBlue.withValues(alpha: 0.08),
                             borderColor: DjiTheme.primaryBlue,
-                            borderStrokeWidth: 1.5,
+                            borderStrokeWidth: 1.2,
                           ),
                         ),
                       ],
                     ),
+                  ],
                   MarkerLayer(
                     markers: [
                       Marker(
@@ -253,6 +368,43 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
                     ),
                   ),
                 ),
+              // Cartão de zonas GEO encontradas próximas a você
+              Positioned(
+                left: 16,
+                right: 16,
+                bottom: 92,
+                child: GeoZoneService.instance.zones.isEmpty
+                    ? const SizedBox.shrink()
+                    : Container(
+                        padding:
+                            const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: DjiTheme.hudGlassStrong,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.shield_outlined,
+                                color: DjiTheme.djiRed, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${GeoZoneService.instance.zones.length} zonas GEO no raio de '
+                                '${GeoZoneService.instance.radiusKm} km • '
+                                '${GeoZoneService.instance.zones.where((z) => z.kind == GeoZoneKind.restricted).length} restritas',
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => _showNearbyZonesSheet(center),
+                              child: const Text('Ver lista',
+                                  style: TextStyle(fontSize: 11.5)),
+                            ),
+                          ],
+                        ),
+                      ),
+              ),
               Positioned(
                 left: 16,
                 right: 16,
@@ -317,6 +469,95 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
     );
   }
 
+  void _showNearbyZonesSheet(LatLng center) {
+    final zones = GeoZoneService.instance.nearestZones(
+      center.latitude,
+      center.longitude,
+      limit: 25,
+    );
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: DjiTheme.surfaceDark,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (_) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 8, 6),
+              child: Row(
+                children: [
+                  const Icon(Icons.shield_outlined, color: DjiTheme.djiRed),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Zonas GEO próximas (${zones.length})',
+                      style: const TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: zones.length,
+                itemBuilder: (ctx, i) {
+                  final z = zones[i];
+                  final dist = GeoZone.distanceMetersBetween(
+                    center.latitude,
+                    center.longitude,
+                    z.centerLat,
+                    z.centerLng,
+                  );
+                  return ListTile(
+                    dense: true,
+                    leading: Icon(
+                      z.kind == GeoZoneKind.restricted
+                          ? Icons.block
+                          : (z.kind == GeoZoneKind.warning
+                              ? Icons.warning_amber
+                              : Icons.info_outline),
+                      color: _zoneColor(z.kind),
+                    ),
+                    title: Text(z.name, style: const TextStyle(fontSize: 13)),
+                    subtitle: Text(
+                      '${z.kindLabel} • ${(dist / 1000).toStringAsFixed(dist < 1000 ? 2 : 1)} km'
+                      '${z.maxAltitudeMeters != null ? ' • limite ${z.maxAltitudeMeters!.round()} m' : ''}\n'
+                      '${z.description ?? ''}',
+                      style: const TextStyle(
+                          fontSize: 11, color: DjiTheme.textSecondary),
+                    ),
+                    isThreeLine: true,
+                    onTap: () {
+                      Navigator.pop(context);
+                      _mapController.move(z.center, 14.0);
+                    },
+                  );
+                },
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(10),
+              child: Text(
+                'Fonte: ${zones.isEmpty ? '—' : zones.first.sourceLabel} • dados públicos, sem API paga',
+                style: const TextStyle(
+                    fontSize: 10, color: DjiTheme.textSecondary),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _showLegendDialog() {
     showDialog(
       context: context,
@@ -337,6 +578,8 @@ class _PreflightMapScreenState extends State<PreflightMapScreen> {
                 'Helipontos, estádios, reservas.'),
             _LegendRow(DjiTheme.djiGreen, 'Recomendada (Verde)',
                 'Parques abertos e Fly Spots.'),
+            _LegendRow(Colors.white54, 'Fonte dos dados',
+                'OpenStreetMap (Overpass) + base pública de aeródromos: gratuitos, baixados direto no aparelho e guardados para uso offline.'),
           ],
         ),
         actions: [
