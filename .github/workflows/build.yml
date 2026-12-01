@@ -50,7 +50,8 @@ jobs:
   build-ios-ipa:
     name: Build iOS IPA (Unsigned for AltStore/Sideloadly/Xcode)
     runs-on: macos-15
-    timeout-minutes: 30
+    # Generoso para absorver a fila de runners macOS do GitHub.
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -93,6 +94,9 @@ jobs:
   create-release:
     name: Create GitHub Release (APK + IPA)
     needs: [ build-android-apk, build-ios-ipa ]
+    # Publica o release mesmo se o job de iOS for cancelado por falta de runner
+    # macOS na fila do GitHub (o APK sai sempre; o IPA entra quando disponível).
+    if: always() && needs.build-android-apk.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download Android APK
@@ -101,13 +105,14 @@ jobs:
           name: SkyFly-L900-Android-APK
           path: release-assets
 
-      - name: Download iOS IPA
+      - name: Download iOS IPA (opcional)
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: SkyFly-L900-iOS-IPA
           path: release-assets
 
-      - name: Publish Release
+      - name: Publish Release (APK)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
@@ -116,6 +121,28 @@ jobs:
             Build automático do **SkyFly L900** (LYZRC L900 / L900 Pro):
             - `app-release.apk` — Android
             - `SkyFly-L900-iOS.ipa` — iPhone/iPad (Sideloadly / AltStore / Xcode)
+
+            Novidades da v1.0.22:
+            - **iPhone (Liquid Glass)**: abas Tudo/Fotos/Vídeos/Favoritos em vidro líquido no Álbum
+            - **Salvar em Fotos**: botão de download em cada foto/vídeo (clipes exportados como GIF animado)
+            - **Mapa gratuito sem API**: OpenStreetMap embutido + fallback CARTO, sem chave paga
+            - **Zonas GEO reais**: baixa aeródromos (base pública) e áreas do OpenStreetMap (Overpass), desenha no mapa e guarda offline
+            - **Avisos com som no celular**: entrada em zona restrita, vento forte/rajadas, GPS fraco, limite de altitude/distância e bateria só para o retorno
+            - **RTH só com sua confirmação**: o app avisa e apita, mas nunca aciona o retorno sozinho
           files: |
             release-assets/app-release.apk
-            release-assets/SkyFly-L900-iOS.ipa
+          fail_on_unmatched_files: true
+
+      - name: Anexar IPA quando o build iOS concluir
+        if: needs.build-ios-ipa.result == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f release-assets/SkyFly-L900-iOS.ipa ]; then
+            gh release upload "v1.0.${{ github.run_number }}" release-assets/SkyFly-L900-iOS.ipa --clobber
+          fi
+
+      - name: Aviso de IPA ausente
+        if: needs.build-ios-ipa.result != 'success'
+        run: |
+          echo "::warning::IPA não anexado: o job de iOS terminou como '${{ needs.build-ios-ipa.result }}' (fila de runner macOS). Reexecute o workflow para gerar o IPA."
