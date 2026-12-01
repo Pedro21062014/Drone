@@ -365,11 +365,15 @@ class GeoZoneStatusPill extends StatelessWidget {
             color: accent,
           ),
           const SizedBox(width: 5),
-          Text(
-            zone != null
-                ? 'Zona ${zone.kindLabel}: ${zone.name.length > 18 ? '${zone.name.substring(0, 18)}…' : zone.name}'
-                : (zonesCount == 0 ? 'GEO: sem dados' : 'GEO OK • $zonesCount zonas'),
-            style: TextStyle(fontSize: 10.5, color: accent),
+          Flexible(
+            child: Text(
+              zone != null
+                  ? 'Zona ${zone.kindLabel}: ${zone.name.length > 18 ? '${zone.name.substring(0, 18)}…' : zone.name}'
+                  : (zonesCount == 0 ? 'GEO: sem dados' : 'GEO OK • $zonesCount zonas'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10.5, color: accent),
+            ),
           ),
           if (wind > 0.4) ...[
             const SizedBox(width: 8),

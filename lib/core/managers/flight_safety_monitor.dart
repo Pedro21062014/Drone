@@ -64,6 +64,9 @@ class FlightSafetyMonitor {
 
   double _lastWindMs = 0.0;
   DateTime? _lastWindAt;
+  int _windHighSamples = 0;
+  int? _windHighSinceMs;
+  static const int _windSustainSamples = 4;
   bool _wasConnected = true;
   bool _wasBraking = false;
 
@@ -88,6 +91,8 @@ class FlightSafetyMonitor {
     _rthPromptAlert = null;
     _lastWindMs = 0.0;
     _lastWindAt = null;
+    _windHighSamples = 0;
+    _windHighSinceMs = null;
     _wasConnected = true;
     _wasBraking = false;
   }
@@ -190,7 +195,23 @@ class FlightSafetyMonitor {
     final prevWind = _lastWindMs;
     final dWind = (wind - prevWind).abs();
     if (airborne) {
+      // Vento forte exige rajada SUSTENTADA: a inclinação usada no cálculo vem
+      // do IMU e um solavanco isolado (ou a própria correção do drone para
+      // segurar a posição) inflava a conta e disparava "vento forte" sem vento.
+      // Só avisamos se o vento estimado ficar alto por vários ciclos seguidos.
       if (wind >= _windStrongMs) {
+        _windHighSamples++;
+        if (_windHighSinceMs == null) {
+          _windHighSinceMs = at.millisecondsSinceEpoch;
+        }
+      } else {
+        _windHighSamples = 0;
+        _windHighSinceMs = null;
+      }
+      final sustained =
+          _windHighSamples >= _windSustainSamples && _windHighSinceMs != null;
+      if (wind >= _windStrongMs && sustained) {
+        // Pico isolado (1-3 ciclos) não avisa; só vira aviso se persistir.
         push(
           FlightAlert(
             id: 'wind_strong',
@@ -204,7 +225,8 @@ class FlightSafetyMonitor {
             emittedAt: at,
           ),
         );
-      } else if (_lastWindAt != null &&
+      } else if (wind < _windStrongMs &&
+          _lastWindAt != null &&
           at.difference(_lastWindAt!).inSeconds <= 12 &&
           dWind >= _windGustDeltaMs) {
         push(

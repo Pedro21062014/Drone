@@ -18,6 +18,7 @@ import '../protocol/l900_udp_adapter.dart';
 import '../protocol/simulator_drone_adapter.dart';
 import 'flight_alert_manager.dart';
 import 'follow_activity_log.dart';
+import 'flight_replay_video_exporter.dart';
 import 'flight_safety_monitor.dart';
 import 'geo_zone_service.dart';
 import 'offline_map_cache_manager.dart';
@@ -51,6 +52,12 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   Uint8List? _latestVideoFrame;
   ControlInput _rawStickInput = const ControlInput();
   L900LinkDiagnostics _diagnostics = const L900LinkDiagnostics();
+
+  /// Último instante em que o piloto encostou de fato nos sticks. Usado para
+  /// soltar o trim e zerar qualquer resíduo do Follow Me quando os dedos saem
+  /// da tela — sem isso o drone podia "ir sozinho para a frente" no ar.
+  DateTime? _lastStickTouchAt;
+  static const Duration _stickHoldFor = Duration(milliseconds: 400);
 
   // Contagem regressiva de 5 segundos para Auto-RTH
   int _autoRthCountdownSec = 0;
@@ -145,6 +152,14 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
   FlightAlert? get rthPromptAlert => _safetyMonitor.rthPromptAlert;
   double get estimatedWindMs => _lastEstimatedWindMs;
   GeoZoneService get geoZoneService => GeoZoneService.instance;
+  /// `true` enquanto o piloto está segurando algum stick (janela de 400 ms
+  /// após o último toque). Fora disso o trim NÃO é enviado ao drone.
+  bool get pilotoNosSticks {
+    final at = _lastStickTouchAt;
+    if (at == null) return false;
+    return DateTime.now().difference(at) < _stickHoldFor;
+  }
+
   FollowActivityLog get followLog => _followLog;
   FollowLogEntry? get followCurrent => _followLog.current;
   String get followStatusText => _followLog.headline;
@@ -189,8 +204,27 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
+      // App foi para segundo plano (notificação, troca de tela, bloqueio):
+      // solta os comandos que estavam na tela, senão o drone continua
+      // recebendo o último stick/trim e se desloca sozinho.
+      releaseManualControl();
       unawaited(persistStateForLifecycle());
     }
+  }
+
+  /// Zera sticks e resíduos de automação no rádio: par no ar imediato.
+  /// Chamado quando o app/HUD perde o foco e também no botão PARAR.
+  void releaseManualControl({bool force = false}) {
+    _lastStickTouchAt = null;
+    final manualNeutral = _rawStickInput.throttle.abs() < 0.02 &&
+        _rawStickInput.yaw.abs() < 0.02 &&
+        _rawStickInput.pitch.abs() < 0.02 &&
+        _rawStickInput.roll.abs() < 0.02;
+    if (!force && !_visualTrackingRunning && manualNeutral) return;
+    _rawStickInput = const ControlInput();
+    _visualGuidance = const VisualTrackGuidance();
+    _adapter.sendControl(const ControlInput());
+    _safeNotify();
   }
 
   Future<void> persistStateForLifecycle() async {
@@ -602,11 +636,18 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
           return;
         }
 
+        // Comando manual: o trim só entra enquanto o piloto está de fato nos
+        // sticks. Antes o pitchTrim era somado em TODO tick de 20 Hz, então um
+        // trim de 0,12 fazia o drone andar sozinho para frente no ar (e o
+        // piloto via "o drone foi sozinho" sem tocar em nada).
+        final holdTrim = _settings.applyTrimAlways || pilotoNosSticks;
+        final trimPitch = holdTrim ? _settings.pitchTrim : 0.0;
+        final trimRoll = holdTrim ? _settings.rollTrim : 0.0;
         final adjusted = ControlInput(
           throttle: _rawStickInput.throttle * mult,
           yaw: _rawStickInput.yaw * mult * _settings.yawExpo,
-          pitch: (_rawStickInput.pitch * mult + _settings.pitchTrim).clamp(-1.0, 1.0),
-          roll: (_rawStickInput.roll * mult + _settings.rollTrim).clamp(-1.0, 1.0),
+          pitch: (_rawStickInput.pitch * mult + trimPitch).clamp(-1.0, 1.0),
+          roll: (_rawStickInput.roll * mult + trimRoll).clamp(-1.0, 1.0),
           headless: _telemetry.headlessMode,
         );
         _adapter.sendControl(adjusted);
@@ -670,6 +711,12 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
 
   void updateStickInput(ControlInput input) {
     _rawStickInput = input;
+    if (input.throttle.abs() > 0.02 ||
+        input.yaw.abs() > 0.02 ||
+        input.pitch.abs() > 0.02 ||
+        input.roll.abs() > 0.02) {
+      _lastStickTouchAt = DateTime.now();
+    }
   }
 
   Future<void> recordTelemetrySnapshotForTest(DroneTelemetry t) async {
@@ -980,6 +1027,32 @@ class DroneController extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<FlightRecord?> loadFullFlightRecord(FlightRecordSummary summary) {
     return _storage.loadFlightRecordFull(summary.id, filePath: summary.filePath);
+  }
+
+  /// Gera o **vídeo do voo** (mapa com o caminho do drone sendo desenhado) e
+  /// salva em Fotos/Galeria. Retorna a mensagem para a tela.
+  Future<String> exportFlightVideo(
+    FlightRecordSummary summary, {
+    void Function(double progress, String stage)? onProgress,
+  }) async {
+    final record =
+        await _storage.loadFlightRecordFull(summary.id, filePath: summary.filePath);
+    if (record == null || record.samples.length < 2) {
+      return 'Não foi possível abrir a telemetria deste voo para gerar o vídeo.';
+    }
+    final result = await FlightReplayVideoExporter.render(
+      record,
+      onProgress: onProgress,
+    );
+    if (!result.ok || result.bytes == null) {
+      return result.message;
+    }
+    final stamp = DateTime.now().millisecondsSinceEpoch;
+    final saved = await _storage.exportVideoBytesToGallery(
+      result.bytes!,
+      fileName: 'skyfly_voo_${summary.id}_$stamp.gif',
+    );
+    return saved.message;
   }
 
   Future<void> deleteFlightRecord(String id) async {

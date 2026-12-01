@@ -61,8 +61,12 @@ class _DualVirtualJoysticksState extends State<DualVirtualJoysticks> {
   @override
   Widget build(BuildContext context) {
     final isMode2 = widget.stickMode == StickMode.mode2;
+    // Antes: padding fixo de 185 px por lado. Em tela estreita (ou com a barra
+    // de gestos) isso estourava o layout e, junto com qualquer outro overlay
+    // sobre a câmera, empurrava o botão de disparo. Agora o joystick se adapta
+    // à largura disponível e nunca passa da borda.
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 185, vertical: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [

@@ -672,6 +672,48 @@ class StorageManager {
     }
   }
 
+  /// Salva um vídeo já codificado (GIF animado do voo) no app Fotos/Galeria.
+  ///
+  /// [fileName] deve terminar em `.gif`. Devolve o resultado com a mensagem
+  /// exibida ao piloto.
+  Future<GalleryExportResult> exportVideoBytesToGallery(
+    Uint8List bytes, {
+    required String fileName,
+  }) async {
+    try {
+      if (bytes.isEmpty) {
+        return const GalleryExportResult(
+          ok: false,
+          message: 'O vídeo saiu vazio. Tente gerar novamente.',
+        );
+      }
+      var granted = await Gal.hasPermission();
+      if (!granted) {
+        granted = await Gal.requestPermission();
+      }
+      if (!granted) {
+        return const GalleryExportResult(
+          ok: false,
+          message:
+              'Permissão de Fotos negada. Libere em Ajustes → SkyFly L900 → Fotos.',
+        );
+      }
+      final root = await _mediaRootDirOrTemp();
+      final safeName = fileName.toLowerCase().endsWith('.gif')
+          ? fileName
+          : '$fileName.gif';
+      final outPath = '${root.path}/$safeName';
+      await File(outPath).writeAsBytes(bytes, flush: true);
+      await Gal.putVideo(outPath, album: 'SkyFly L900');
+      return const GalleryExportResult(
+        ok: true,
+        message: 'Vídeo salvo em Fotos/Galeria (álbum SkyFly L900).',
+      );
+    } catch (e) {
+      return GalleryExportResult(ok: false, message: 'Falha ao salvar: $e');
+    }
+  }
+
   /// Monta o GIF animado de um clipe (exposto para testes).
   Future<Uint8List?> buildAnimatedGifFromClip(
     CapturedMediaItem item, {

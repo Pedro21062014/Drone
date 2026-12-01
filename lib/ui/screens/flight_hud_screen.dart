@@ -61,6 +61,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      _sweepResidualTrims();
       _eventSub = context.read<DroneController>().eventStream.listen((evt) {
         if (!mounted) return;
         // Avisos de segurança (GEO/vento/bateria) têm banner próprio com som.
@@ -74,8 +75,35 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
     });
   }
 
+  /// Um trim esquecido (pitch/roll) fazia o drone sair andando sozinho no ar.
+  /// Ao abrir o HUD conferimos: se está fora de zero, zeramos e avisamos o
+  /// piloto com um recado curto.
+  void _sweepResidualTrims() {
+    final ctrl = context.read<DroneController>();
+    final s = ctrl.settings;
+    if (s.pitchTrim.abs() < 0.005 && s.rollTrim.abs() < 0.005) return;
+    ctrl.updateSettings(s.copyWith(pitchTrim: 0.0, rollTrim: 0.0));
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        const SnackBar(
+          backgroundColor: Color(0xEB10131A),
+          duration: Duration(seconds: 4),
+          content: Text(
+            'Trim de inclinação zerado para o drone não sair andando sozinho. '
+            'Ajuste fino agora só vale com o dedo no stick.',
+            style: TextStyle(color: Colors.white, fontSize: 12),
+          ),
+        ),
+      );
+  }
+
   @override
   void dispose() {
+    // Solta os sticks ao sair do HUD (volta para o menu, minimiza, etc.).
+    try {
+      context.read<DroneController>().releaseManualControl(force: true);
+    } catch (_) {}
     _eventSub?.cancel();
     _eventBannerTimer?.cancel();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -248,6 +276,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                       // Voltar (<)
                       GestureDetector(
                         onTap: () {
+                          // Solta os sticks antes de sair: o drone não pode
+                          // sair andando só porque o último comando ficou no rádio.
+                          ctrl.releaseManualControl(force: true);
                           ctrl.disconnect();
                           Navigator.pop(context);
                         },
@@ -615,12 +646,18 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
             left: 6,
             top: 64,
             bottom: 10,
-            child: Column(
+            child: LayoutBuilder(
+              builder: (context, leftConstraints) => Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Column(
-                  children: [
+                // Em telas baixas (HUD em celular pequeno) a coluna de ícones
+                // encolhe em vez de estourar para fora da tela.
+                Flexible(
+                  child: SingleChildScrollView(
+                    physics: const NeverScrollableScrollPhysics(),
+                    child: Column(
+                      children: [
                     _DjiLeftIcon(
                       icon: Icons.route,
                       tooltip: 'Waypoints',
@@ -689,7 +726,9 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                             showVirtualJoysticks: !s.showVirtualJoysticks),
                       ),
                     ),
-                  ],
+                      ],
+                    ),
+                  ),
                 ),
 
                 // Minimapa / Radar + Telemetria ao lado (exatamente como Pág. 4)
@@ -732,6 +771,7 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
                   ],
                 ),
               ],
+              ),
             ),
           ),
 
@@ -1266,13 +1306,21 @@ class _FlightHudScreenState extends State<FlightHudScreen> {
               ),
             ),
 
-          // 14. PÍLULA DE STATUS GEO + VENTO (rodapé direito)
+          // 14. PÍLULA DE STATUS GEO + VENTO (canto inferior esquerdo)
+          // Fica ao lado do minimapa, longe da coluna direita de captura — antes
+          // ela flutuava em cima do botão de disparo e da telemetria de câmera.
           Positioned(
-            right: 12,
-            bottom: 84,
-            child: GestureDetector(
-              onTap: () => AlertSettingsSheet.show(context),
-              child: const GeoZoneStatusPill(),
+            left: 0,
+            right: 0,
+            bottom: 2,
+            child: Center(
+              child: GestureDetector(
+                onTap: () => AlertSettingsSheet.show(context),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 225),
+                  child: const GeoZoneStatusPill(),
+                ),
+              ),
             ),
           ),
                   ],

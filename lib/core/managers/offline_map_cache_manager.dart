@@ -9,6 +9,8 @@ import 'package:flutter/painting.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'offline_tile_sniffer.dart';
+
 class TileCoordKey {
   final int z;
   final int x;
@@ -32,11 +34,17 @@ class CachedTileLookupResult {
   final int subX;
   final int subY;
 
+  /// `true` quando o tile encontrado é o cartão "Map data not yet available"
+  /// (sem imagem). Nesse caso o chamador prefere o placeholder do app ou o
+  /// zoom pai real, nunca o cartão cinza.
+  final bool placeholder;
+
   const CachedTileLookupResult({
     required this.bytes,
     this.dz = 0,
     this.subX = 0,
     this.subY = 0,
+    this.placeholder = false,
   });
 
   bool get isExact => dz == 0;
@@ -143,6 +151,29 @@ class OfflineMapCacheManager extends ChangeNotifier {
   /// Fallback de mapa padrão (também sem chave) caso o OSM esteja bloqueado.
   static const String streetFallbackUrlTemplate =
       'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png';
+
+  /// Zoom máximo em que o provedor de satélite entrega imagem real. Evita que
+  /// o mapa peça tiles acima da cobertura (que voltam como "Map data not yet
+  /// available") — o flutter_map reamostra o último nível válido.
+  static const int maxNativeZoom = 19;
+
+  /// Cache rápido em memória com o veredito do "cartão cinza" por tile, para
+  /// não decodificar a mesma imagem repetidas vezes.
+  static final Map<String, bool> _placeholderVerdict = <String, bool>{};
+
+  /// Devolve `true` quando os bytes são o cartão "sem imagem" do provedor.
+  static bool isPlaceholderTile(Uint8List bytes, {String? cacheKey}) {
+    if (cacheKey != null) {
+      final cached = _placeholderVerdict[cacheKey];
+      if (cached != null) return cached;
+    }
+    final verdict = OfflineTileSniffer.isPlaceholderCard(bytes);
+    if (cacheKey != null) {
+      if (_placeholderVerdict.length > 4000) _placeholderVerdict.clear();
+      _placeholderVerdict[cacheKey] = verdict;
+    }
+    return verdict;
+  }
 
   List<OfflineMapRegion> _regions = [];
   OfflineTileDownloadProgress _progress = const OfflineTileDownloadProgress();
@@ -334,12 +365,21 @@ class OfflineMapCacheManager extends ChangeNotifier {
         (layerKey == streetLayerKey ? satelliteLayerKey : streetLayerKey),
     ];
 
+    // Tile exato salvo antes da correção do "Map data not yet available":
+    // devolvemos já marcado como sem imagem para o mapa usar o pai real.
     if (allowExact) {
       for (final layer in layersToCheck) {
         final f = File('${root.path}/$layer/$z/$x/$y.tile');
         if (await f.exists()) {
           final bytes = await f.readAsBytes();
           if (bytes.length > 64) {
+            final key = '$layer/$z/$x/$y';
+            if (isPlaceholderTile(bytes, cacheKey: key)) {
+              return CachedTileLookupResult(
+                bytes: bytes,
+                placeholder: true,
+              );
+            }
             return CachedTileLookupResult(bytes: bytes);
           }
         }
@@ -357,6 +397,11 @@ class OfflineMapCacheManager extends ChangeNotifier {
           if (await f.exists()) {
             final bytes = await f.readAsBytes();
             if (bytes.length > 64) {
+              final key = '$layer/$pz/$px/$py';
+              if (isPlaceholderTile(bytes, cacheKey: key)) {
+                // Este nível também era cartão sem imagem: procura mais acima.
+                continue;
+              }
               final mask = (1 << dz) - 1;
               return CachedTileLookupResult(
                 bytes: bytes,
@@ -721,6 +766,64 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
     return await decode(buffer);
   }
 
+  /// Baixa da rede o tile de um nível de zoom ACIMA (mais afastado) do tile
+  /// pedido. É o que salva o zoom aproximado quando o satélite não tem imagem
+  /// naquele nível: o mapa mostra a imagem real do nível de cobertura em vez
+  /// do cartão "Map data not yet available".
+  Future<CachedTileLookupResult?> _fetchParentTileFromNetwork(
+    _CachedTileImageProvider key, {
+    int maxLevelsUp = 4,
+  }) async {
+    final mgr = OfflineMapCacheManager.instance;
+    for (int dz = 1; dz <= maxLevelsUp; dz++) {
+      final pz = key.z - dz;
+      if (pz < 1) return null;
+      final px = key.x >> dz;
+      final py = key.y >> dz;
+      final url = OfflineMapCacheManager.tileUrl(key.layerKey, pz, px, py);
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
+      try {
+        final req = await client.getUrl(Uri.parse(url));
+        req.headers.set(HttpHeaders.userAgentHeader, 'com.skyfly.l900/1.0.28');
+        final res = await req.close().timeout(const Duration(seconds: 5));
+        if (res.statusCode != HttpStatus.ok) {
+          await res.drain<void>();
+          continue;
+        }
+        final bytes = await consolidateHttpClientResponseBytes(res);
+        if (bytes.length <= 64) continue;
+        if (OfflineMapCacheManager.isPlaceholderTile(
+          bytes,
+          cacheKey: '${key.layerKey}/$pz/$px/$py',
+        )) {
+          continue;
+        }
+        // Aproveita e guarda no cache offline para as próximas aberturas.
+        final parentFile = await mgr.tileFileFor(key.layerKey, pz, px, py);
+        if (parentFile != null) {
+          unawaited(
+            parentFile.parent
+                .create(recursive: true)
+                .then((_) => parentFile.writeAsBytes(bytes, flush: false))
+                .catchError((_) => parentFile),
+          );
+        }
+        final mask = (1 << dz) - 1;
+        return CachedTileLookupResult(
+          bytes: bytes,
+          dz: dz,
+          subX: key.x & mask,
+          subY: key.y & mask,
+        );
+      } catch (_) {
+        continue;
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
   Future<ui.Codec> _loadAsync(
     _CachedTileImageProvider key,
     ImageDecoderCallback decode,
@@ -732,8 +835,28 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
     if (cacheFile != null && await cacheFile.exists()) {
       final bytes = await cacheFile.readAsBytes();
       if (bytes.length > 64) {
-        final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-        return await decode(buffer);
+        final cacheKey = '${key.layerKey}/${key.z}/${key.x}/${key.y}';
+        if (!OfflineMapCacheManager.isPlaceholderTile(bytes,
+            cacheKey: cacheKey)) {
+          final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+          return await decode(buffer);
+        }
+        // Tile salvo antes da correção: cartão "Map data not yet available".
+        // Apaga para nunca mais ser usado e tenta um nível de zoom real.
+        unawaited(cacheFile.delete().catchError((_) => cacheFile));
+        final parentHit = await mgr.lookupCachedTileOrParent(
+          key.layerKey,
+          key.z,
+          key.x,
+          key.y,
+          allowExact: false,
+          allowParent: true,
+          allowCrossLayer: true,
+        );
+        if (parentHit != null) {
+          return await _decodeCroppedParent(parentHit, decode);
+        }
+        return await _offlinePlaceholderCodec(decode);
       }
     }
 
@@ -749,7 +872,7 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
         allowParent: true,
         allowCrossLayer: true,
       );
-      if (cachedHit != null) {
+      if (cachedHit != null && !cachedHit.placeholder) {
         return await _decodeCroppedParent(cachedHit, decode);
       }
     }
@@ -776,6 +899,37 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
         throw StateError('Tile vazio');
       }
       mgr.reportNetworkSuccess();
+      // O provedor de satélite responde 200 com um cartão cinza escrito
+      // "Map data not yet available" onde não há imagem. Isso NÃO é um tile
+      // válido: nunca é gravado no cache e o mapa cai para o zoom pai.
+      final isPlaceholder = OfflineMapCacheManager.isPlaceholderTile(
+        bytes,
+        cacheKey: '${key.layerKey}/${key.z}/${key.x}/${key.y}',
+      );
+      if (isPlaceholder) {
+        final parentHit = await mgr.lookupCachedTileOrParent(
+          key.layerKey,
+          key.z,
+          key.x,
+          key.y,
+          allowExact: false,
+          allowParent: true,
+          allowCrossLayer: true,
+        );
+        if (parentHit != null) {
+          return await _decodeCroppedParent(parentHit, decode);
+        }
+        // Sem cache do nível pai: tenta a imagem do nível nativo máximo
+        // direto na rede (o que o satélite realmente tem de cobertura).
+        final nativeHit = await _fetchParentTileFromNetwork(
+          key,
+          maxLevelsUp: 4,
+        );
+        if (nativeHit != null) {
+          return await _decodeCroppedParent(nativeHit, decode);
+        }
+        return await _offlinePlaceholderCodec(decode);
+      }
       if (cacheFile != null) {
         unawaited(
           cacheFile.parent
@@ -828,12 +982,20 @@ class _CachedTileImageProvider extends ImageProvider<_CachedTileImageProvider> {
         key.z,
         key.x,
         key.y,
-        allowExact: true,
+        allowExact: false,
         allowParent: true,
         allowCrossLayer: true,
       );
-      if (fallbackHit != null) {
+      if (fallbackHit != null && !fallbackHit.placeholder) {
         return await _decodeCroppedParent(fallbackHit, decode);
+      }
+      // Último recurso antes do placeholder: imagem real do nível de cobertura
+      // direto do provedor (só vale a pena se houver rede).
+      if (!mgr.shouldPreferCacheOverNetwork) {
+        final nativeHit = await _fetchParentTileFromNetwork(key, maxLevelsUp: 3);
+        if (nativeHit != null) {
+          return await _decodeCroppedParent(nativeHit, decode);
+        }
       }
       return await _offlinePlaceholderCodec(decode);
     } finally {

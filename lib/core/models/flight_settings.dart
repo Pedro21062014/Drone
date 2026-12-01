@@ -28,6 +28,10 @@ class FlightSettings {
   final bool showVirtualJoysticks;
   final double pitchTrim; // -0.2 a +0.2
   final double rollTrim; // -0.2 a +0.2
+  /// Aplica o trim só enquanto o piloto está no stick. Com `false` (padrão),
+  /// um drone parado no ar NUNCA recebe inclinação residual do trim — era isso
+  /// que fazia o drone "ir sozinho para frente" sem ninguém mexer no comando.
+  final bool applyTrimAlways;
   final double yawExpo; // 0.1 a 1.0
 
   // Camera
@@ -62,6 +66,7 @@ class FlightSettings {
     this.showVirtualJoysticks = true,
     this.pitchTrim = 0.0,
     this.rollTrim = 0.0,
+    this.applyTrimAlways = false,
     this.yawExpo = 0.5,
     this.showGridlines = false,
     this.showHistogram = false,
@@ -115,6 +120,7 @@ class FlightSettings {
     bool? showVirtualJoysticks,
     double? pitchTrim,
     double? rollTrim,
+    bool? applyTrimAlways,
     double? yawExpo,
     bool? showGridlines,
     bool? showHistogram,
@@ -148,6 +154,7 @@ class FlightSettings {
       showVirtualJoysticks: showVirtualJoysticks ?? this.showVirtualJoysticks,
       pitchTrim: pitchTrim ?? this.pitchTrim,
       rollTrim: rollTrim ?? this.rollTrim,
+      applyTrimAlways: applyTrimAlways ?? this.applyTrimAlways,
       yawExpo: yawExpo ?? this.yawExpo,
       showGridlines: showGridlines ?? this.showGridlines,
       showHistogram: showHistogram ?? this.showHistogram,
@@ -180,6 +187,7 @@ class FlightSettings {
         'showVirtualJoysticks': showVirtualJoysticks,
         'pitchTrim': pitchTrim,
         'rollTrim': rollTrim,
+        'applyTrimAlways': applyTrimAlways,
         'yawExpo': yawExpo,
         'showGridlines': showGridlines,
         'showHistogram': showHistogram,
@@ -243,6 +251,7 @@ class FlightSettings {
       showVirtualJoysticks: json['showVirtualJoysticks'] as bool? ?? true,
       pitchTrim: (json['pitchTrim'] as num?)?.toDouble() ?? 0.0,
       rollTrim: (json['rollTrim'] as num?)?.toDouble() ?? 0.0,
+      applyTrimAlways: json['applyTrimAlways'] as bool? ?? false,
       yawExpo: (json['yawExpo'] as num?)?.toDouble() ?? 0.5,
       showGridlines: json['showGridlines'] as bool? ?? false,
       showHistogram: json['showHistogram'] as bool? ?? false,

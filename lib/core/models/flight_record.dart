@@ -58,11 +58,15 @@ class FlightSample {
 
   /// Estima a velocidade do vento em voo pela inclinação real do IMU
   /// necessária para compensar o arrasto além do movimento horizontal medido.
+  ///
+  /// Cuidado importante: quando o drone está ARMADO mas **parado no chão** com
+  /// o acelerador em zero, o firmware inclina o chassi alguns graus ao armar os
+  /// motores. Isso era lido como "inclinação sem velocidade" = vento alto, e o
+  /// app avisava "vento forte" sem vento nenhum. Por isso o cálculo só vale
+  /// com o drone realmente no ar (altura > 0,4 m).
   static double estimateWindSpeedMs(DroneTelemetry t) {
-    final airborne = t.isMotorsArmed ||
-        t.altitudeMeters >= 0.35 ||
-        t.downwardSensorMeters >= 0.35;
-    if (!airborne) return 0.0;
+    final flying = t.altitudeMeters > 0.4 || t.downwardSensorMeters > 0.4;
+    if (!flying) return 0.0;
     final tiltDeg =
         math.sqrt(t.rollDeg * t.rollDeg + t.pitchDeg * t.pitchDeg);
     final expectedTiltDeg = t.horizontalSpeedMs * 1.85;

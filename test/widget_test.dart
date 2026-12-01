@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:image/image.dart' as img;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -10,10 +12,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skyfly_l900/core/managers/drone_controller.dart';
 import 'package:skyfly_l900/core/managers/animated_gif_encoder.dart';
 import 'package:skyfly_l900/core/managers/flight_alert_manager.dart';
+import 'package:skyfly_l900/core/managers/flight_replay_video_exporter.dart';
 import 'package:skyfly_l900/core/managers/flight_safety_monitor.dart';
 import 'package:skyfly_l900/core/managers/follow_activity_log.dart';
 import 'package:skyfly_l900/core/managers/geo_zone_service.dart';
 import 'package:skyfly_l900/core/managers/offline_map_cache_manager.dart';
+import 'package:skyfly_l900/core/managers/offline_tile_sniffer.dart';
 import 'package:skyfly_l900/core/managers/smart_battery_rth_manager.dart';
 import 'package:skyfly_l900/core/managers/storage_manager.dart';
 import 'package:skyfly_l900/core/managers/visual_body_tracker.dart';
@@ -31,6 +35,8 @@ import 'package:skyfly_l900/ui/screens/album_screen.dart';
 import 'package:skyfly_l900/ui/screens/flight_hud_screen.dart';
 import 'package:skyfly_l900/ui/screens/flight_replay_screen.dart';
 import 'package:skyfly_l900/ui/screens/profile_screen.dart';
+import 'package:skyfly_l900/ui/widgets/flight_alert_banner.dart';
+import 'package:skyfly_l900/ui/widgets/virtual_joystick.dart';
 
 void main() {
   test('SmartBatteryRTHManager calcula reserva amarela e alerta crítico', () {
@@ -1316,6 +1322,50 @@ void main() {
     ctrl.dispose();
   });
 
+  testWidgets('HUD: pílula GEO não cobre o botão de captura e joysticks cabem na tela',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late DroneController ctrl;
+    await tester.runAsync(() async {
+      tmpDir = await Directory.systemTemp.createTemp('skyfly_hud_layout_');
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmpDir);
+      ctrl = DroneController();
+      await ctrl.setConnectionMode(DroneConnectionMode.simulator);
+    });
+    await tester.binding.setSurfaceSize(const Size(800, 360));
+    addTearDown(() async {
+      await tester.binding.setSurfaceSize(null);
+      OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+      await tester.runAsync(() async {
+        if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      });
+    });
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: ctrl,
+        child: const MaterialApp(home: FlightHudScreen()),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // Joysticks virtuais visíveis por padrão: precisam caber sem overflow.
+    expect(find.byType(DualVirtualJoysticks), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // A pílula GEO fica no rodapé central, longe da coluna direita de captura.
+    final pill = find.byType(GeoZoneStatusPill);
+    expect(pill, findsOneWidget);
+    final pillRect = tester.getRect(pill);
+    expect(pillRect.right, lessThan(800 - 120)); // não entra na coluna direita
+    expect(pillRect.center.dx, closeTo(400, 40)); // centralizada no rodapé
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    ctrl.dispose();
+  });
+
   test('Mídia salva (foto e vídeo) sobrevive ao fechar/reabrir o app e à perda de SharedPreferences', () async {
     SharedPreferences.setMockInitialValues({});
     final tmpDir = await Directory.systemTemp.createTemp('skyfly_media_persist_');
@@ -1938,7 +1988,32 @@ void main() {
 
     final kinds = eval.newAlerts.map((a) => a.kind).toList();
     expect(kinds, contains(FlightAlertKind.geofenceEntry));
-    expect(kinds, contains(FlightAlertKind.windStrong));
+    // Vento forte só soa depois de alguns ciclos seguidos (evita pico isolado
+    // do IMU virar aviso falso de vento). Um ciclo só não deve avisar.
+    expect(kinds, isNot(contains(FlightAlertKind.windStrong)));
+    var windAlertCount = 0;
+    for (int i = 1; i <= 6; i++) {
+      final follow = monitor.evaluate(
+        telemetry: telemetryInZone,
+        settings: settings,
+        battery: const SmartBatteryRthSnapshot(
+          currentBatteryPercent: 74,
+          currentVoltage: 7.9,
+          requiredRthBatteryPercent: 18,
+          estimatedReturnSeconds: 90,
+          alertLevel: SmartBatteryAlertLevel.normal,
+        ),
+        zoneContaining: zone,
+        signedDistanceToZone: -50,
+        nearestZone: zone,
+        signedDistanceToNearest: -50,
+        now: DateTime(2026, 1, 1, 12, 0, i),
+      );
+      windAlertCount += follow.newAlerts
+          .where((a) => a.kind == FlightAlertKind.windStrong)
+          .length;
+    }
+    expect(windAlertCount, greaterThan(0));
     expect(eval.insideRestrictedZone, isTrue);
     expect(eval.activeZone?.name, 'Zona Restrita Teste');
     // Nenhuma ação automática: o monitor não muda estado de voo sozinho.
@@ -2173,5 +2248,277 @@ void main() {
       now: now,
     );
     expect(log.entries.last.kind, FollowActionKind.backingUp);
+  });
+
+  // ============ v1.0.28: mapa sem "Map data not yet available" ============
+
+  test('OfflineTileSniffer rejeita o cartão "Map data not yet available"', () {
+    // Cartão cinza claro com um "texto" branco no meio (caso ESRI).
+    final card = img.Image(width: 128, height: 128);
+    img.fill(card, color: img.ColorRgb8(204, 204, 204));
+    for (int y = 58; y < 66; y++) {
+      for (int x = 30; x < 100; x++) {
+        if ((x ~/ 4 + y ~/ 3) % 5 != 0) {
+          card.setPixelRgb(x, y, 245, 245, 245);
+        }
+      }
+    }
+    final cardJpg = Uint8List.fromList(img.encodeJpg(card, quality: 70));
+    expect(OfflineTileSniffer.isPlaceholderCard(cardJpg), isTrue);
+
+    // Imagem real de terreno (muito verde/marrom e com relevo) NÃO é cartão.
+    final terrain = img.Image(width: 128, height: 128);
+    final rnd = math.Random(7);
+    for (int y = 0; y < 128; y++) {
+      for (int x = 0; x < 128; x++) {
+        final v = rnd.nextInt(60);
+        terrain.setPixelRgb(x, y, 60 + v, 90 + v, 40 + v);
+      }
+    }
+    final terrainJpg = Uint8List.fromList(img.encodeJpg(terrain, quality: 80));
+    expect(OfflineTileSniffer.isPlaceholderCard(terrainJpg), isFalse);
+  });
+
+  test('Mapa: tile exato salvo como cartão cinza é marcado e o pai real é usado',
+      () async {
+    final tmp = await Directory.systemTemp.createTemp('skyfly_tiles28_');
+    addTearDown(() async {
+      try {
+        await tmp.delete(recursive: true);
+      } catch (_) {}
+    });
+    OfflineMapCacheManager.instance.setOverrideRootDirForTest(tmp);
+
+    // Tile "ruim" salvo em z14 (cartão cinza) e tile "bom" salvo em z13 (pai).
+    final badCard = img.Image(width: 128, height: 128);
+    img.fill(badCard, color: img.ColorRgb8(204, 204, 204));
+    for (int y = 60; y < 64; y++) {
+      for (int x = 25; x < 105; x++) {
+        badCard.setPixelRgb(x, y, 250, 250, 250);
+      }
+    }
+    final badBytes = Uint8List.fromList(img.encodeJpg(badCard, quality: 70));
+
+    final good = img.Image(width: 128, height: 128);
+    final rnd = math.Random(3);
+    for (int y = 0; y < 128; y++) {
+      for (int x = 0; x < 128; x++) {
+        final v = rnd.nextInt(70);
+        good.setPixelRgb(x, y, 90 + v, 120 + v, 70 + v);
+      }
+    }
+    final goodBytes = Uint8List.fromList(img.encodeJpg(good, quality: 85));
+
+    final layer = OfflineMapCacheManager.satelliteLayerKey;
+    final badFile = File('${tmp.path}/$layer/14/100/200.tile');
+    await badFile.create(recursive: true);
+    await badFile.writeAsBytes(badBytes);
+    final goodFile = File('${tmp.path}/$layer/13/50/100.tile');
+    await goodFile.create(recursive: true);
+    await goodFile.writeAsBytes(goodBytes);
+
+    // Exato: é cartão → vem marcado como placeholder.
+    final exactHit =
+        await OfflineMapCacheManager.instance.lookupCachedTileOrParent(
+      layer,
+      14,
+      100,
+      200,
+      allowParent: false,
+      allowCrossLayer: false,
+    );
+    expect(exactHit, isNotNull);
+    expect(exactHit!.placeholder, isTrue);
+
+    // Sem o exato, o pai real é devolvido (nada de cartão cinza na tela).
+    final parentHit =
+        await OfflineMapCacheManager.instance.lookupCachedTileOrParent(
+      layer,
+      14,
+      100,
+      200,
+      allowExact: false,
+      allowParent: true,
+      allowCrossLayer: false,
+    );
+    expect(parentHit, isNotNull);
+    expect(parentHit!.placeholder, isFalse);
+    expect(parentHit.dz, 1);
+
+    OfflineMapCacheManager.instance.setOverrideRootDirForTest(null);
+  });
+
+  // ============ v1.0.28: vento só com o drone no ar ============
+
+  test('Vento forte só com o drone no ar: armado no chão com inclinação não conta',
+      () {
+    const noChao = DroneTelemetry(
+      isMotorsArmed: true,
+      altitudeMeters: 0.0,
+      downwardSensorMeters: 0.0,
+      rollDeg: 6.0,
+      pitchDeg: -7.0,
+      horizontalSpeedMs: 0.0,
+    );
+    expect(FlightSample.estimateWindSpeedMs(noChao), 0.0);
+
+    const noAr = DroneTelemetry(
+      isMotorsArmed: true,
+      altitudeMeters: 12.0,
+      rollDeg: 6.0,
+      pitchDeg: 7.0,
+      horizontalSpeedMs: 0.0,
+    );
+    expect(FlightSample.estimateWindSpeedMs(noAr), greaterThan(2.0));
+  });
+
+  test('FlightSafetyMonitor não grita "vento forte" com pico isolado', () {
+    final monitor = FlightSafetyMonitor();
+    const settings = FlightSettings();
+    // Um único ciclo com inclinação alta (pico) e depois normal.
+    final spike = monitor.evaluate(
+      telemetry: const DroneTelemetry(
+        isMotorsArmed: true,
+        altitudeMeters: 15.0,
+        rollDeg: 12.0,
+        pitchDeg: 12.0,
+        batteryPercent: 80.0,
+        batteryVoltage: 7.9,
+        satellites: 12,
+        gpsModeEnabled: true,
+      ),
+      settings: settings,
+      battery: const SmartBatteryRthSnapshot(),
+    );
+    expect(
+      spike.newAlerts.any((a) => a.kind == FlightAlertKind.windStrong),
+      isFalse,
+    );
+
+    // Vento sustentado por vários ciclos: agora sim avisa.
+    var sawWindAlert = false;
+    for (int i = 0; i < 6; i++) {
+      final ev = monitor.evaluate(
+        telemetry: const DroneTelemetry(
+          isMotorsArmed: true,
+          altitudeMeters: 15.0,
+          rollDeg: 16.0,
+          pitchDeg: 16.0,
+          horizontalSpeedMs: 0.0,
+          batteryPercent: 80.0,
+          batteryVoltage: 7.9,
+          satellites: 12,
+          gpsModeEnabled: true,
+        ),
+        settings: settings,
+        battery: const SmartBatteryRthSnapshot(),
+      );
+      if (ev.newAlerts.any((a) => a.kind == FlightAlertKind.windStrong)) {
+        sawWindAlert = true;
+      }
+    }
+    expect(sawWindAlert, isTrue);
+  });
+
+  // ============ v1.0.28: trim só com o dedo no stick ============
+
+  test('Trim não inclina o drone quando o piloto soltou os sticks', () async {
+    SharedPreferences.setMockInitialValues({});
+    late Directory tmpDir;
+    late DroneController ctrl;
+    tmpDir = await Directory.systemTemp.createTemp('skyfly_trim_');
+    ctrl = DroneController(overrideStorageDirForTest: tmpDir);
+    addTearDown(() async {
+      ctrl.dispose();
+      try {
+        await tmpDir.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    ctrl.updateSettings(
+      ctrl.settings.copyWith(pitchTrim: 0.12, applyTrimAlways: false),
+    );
+    // Nunca encostou no stick.
+    expect(ctrl.pilotoNosSticks, isFalse);
+
+    // Com o dedo no stick, o trim volta a valer (ajuste fino de verdade).
+    ctrl.updateStickInput(const ControlInput(pitch: 0.0, roll: 0.0));
+    expect(ctrl.pilotoNosSticks, isFalse);
+    ctrl.updateStickInput(const ControlInput(pitch: -0.30));
+    expect(ctrl.pilotoNosSticks, isTrue);
+
+    // releaseManualControl derruba o "dedo" e zera o comando.
+    ctrl.releaseManualControl(force: true);
+    expect(ctrl.pilotoNosSticks, isFalse);
+  });
+
+  // ============ v1.0.28: vídeo do voo (mapa + caminho) ============
+
+  test('Vídeo do voo desenha o caminho e gera GIF com o drone em movimento',
+      () async {
+    final samples = <FlightSample>[];
+    for (int i = 0; i <= 40; i++) {
+      samples.add(FlightSample(
+        elapsedMs: i * 1000,
+        latitude: -22.5760 + i * 0.00006,
+        longitude: -44.9600 + i * 0.00009,
+        altitudeMeters: 20.0 + i * 0.2,
+        distanceToHomeMeters: i * 2.0,
+        horizontalSpeedMs: 4.0,
+        verticalSpeedMs: 0.3,
+        rollDeg: 1.0,
+        pitchDeg: 2.0,
+        yawDeg: 45.0,
+        batteryPercent: 90.0 - i * 0.2,
+        batteryVoltage: 7.9,
+        satellites: 12,
+        gpsLocationOk: true,
+        gpsModeEnabled: true,
+        flightModeLabel: 'GPS',
+        isMotorsArmed: true,
+        isRthActive: false,
+        wifiSignalPercent: 80,
+        windSpeedMs: 2.0,
+      ));
+    }
+    final summary = FlightRecordSummary(
+      id: 'video_test',
+      title: 'Voo de teste',
+      startedAt: DateTime(2026, 11, 29, 9, 0),
+      endedAt: DateTime(2026, 11, 29, 9, 1),
+      durationSeconds: 40,
+      modeName: 'Simulador L900',
+      maxAltitudeMeters: 28.0,
+      maxDistanceMeters: 80.0,
+      maxSpeedMs: 4.0,
+      minBatteryPercent: 82.0,
+      sampleCount: samples.length,
+      homeLatitude: -22.5760,
+      homeLongitude: -44.9600,
+      lastLatitude: samples.last.latitude,
+      lastLongitude: samples.last.longitude,
+      maxSatellites: 12,
+      minSatellites: 10,
+      flightEnvironmentMode: 'GPS',
+    );
+    final record = FlightRecord(summary: summary, samples: samples);
+
+    final result = await FlightReplayVideoExporter.render(
+      record,
+      frames: 6,
+      width: 180,
+      height: 320,
+    );
+    expect(result.ok, isTrue);
+    expect(result.bytes, isNotNull);
+    expect(result.frameCount, 6);
+    // Cabeçalho GIF89a e assinatura de animação NETSCAPE2.0.
+    final bytes = result.bytes!;
+    expect(String.fromCharCodes(bytes.sublist(0, 6)), 'GIF89a');
+    final asString = String.fromCharCodes(
+      bytes.sublist(0, math.min(bytes.length, 800)),
+    );
+    expect(asString.contains('NETSCAPE2.0'), isTrue);
+    expect(bytes.length, greaterThan(2000));
   });
 }

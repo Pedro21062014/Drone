@@ -33,6 +33,9 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
   double _speed = 1.0;
   int _sampleIndex = 0;
   Timer? _playTimer;
+  bool _exportingVideo = false;
+  double _exportProgress = 0.0;
+  String _exportStage = '';
 
   @override
   void initState() {
@@ -166,6 +169,106 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
     }
   }
 
+  /// Gera o vídeo do voo (mapa + caminho do drone) e salva em Fotos/Galeria.
+  Future<void> _exportFlightVideo() async {
+    if (_exportingVideo) return;
+    final ctrl = context.read<DroneController>();
+    setState(() {
+      _exportingVideo = true;
+      _exportProgress = 0.0;
+      _exportStage = 'Preparando o vídeo do voo…';
+      _playing = false;
+    });
+    _playTimer?.cancel();
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) {
+          // Mantém o diálogo sincronizado com o progresso real.
+          Future<void>.delayed(const Duration(milliseconds: 120)).then((_) {
+            if (dialogCtx.mounted) setDialogState(() {});
+          });
+          return AlertDialog(
+            backgroundColor: DjiTheme.surfaceDark,
+            title: const Row(
+              children: [
+                Icon(Icons.movie_creation_outlined,
+                    color: DjiTheme.djiGreen, size: 20),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text('Gerando o vídeo do voo',
+                      style: TextStyle(fontSize: 15)),
+                ),
+              ],
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'O vídeo mostra o mapa com o caminho do drone sendo '
+                  'desenhado durante o voo.',
+                  style: const TextStyle(
+                      fontSize: 12, color: DjiTheme.textSecondary),
+                ),
+                const SizedBox(height: 14),
+                LinearProgressIndicator(
+                  value: _exportProgress <= 0 ? null : _exportProgress,
+                  backgroundColor: Colors.white12,
+                  color: DjiTheme.djiGreen,
+                  minHeight: 6,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _exportStage.isEmpty
+                      ? 'Trabalhando…'
+                      : '$_exportStage  (${(_exportProgress * 100).round()}%)',
+                  style: const TextStyle(fontSize: 11, color: Colors.white70),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+
+    String message;
+    try {
+      message = await ctrl.exportFlightVideo(
+        widget.summary,
+        onProgress: (p, stage) {
+          if (!mounted) return;
+          setState(() {
+            _exportProgress = p.clamp(0.0, 1.0);
+            _exportStage = stage;
+          });
+        },
+      );
+    } catch (e) {
+      message = 'Falha ao gerar o vídeo: $e';
+    }
+
+    if (!mounted) return;
+    Navigator.of(context, rootNavigator: true).pop();
+    setState(() {
+      _exportingVideo = false;
+      _exportProgress = 0.0;
+      _exportStage = '';
+    });
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xEB10131A),
+          duration: const Duration(seconds: 4),
+          content: Text(message,
+              style: const TextStyle(color: Colors.white, fontSize: 12)),
+        ),
+      );
+  }
+
   String _formatMs(int ms) {
     final totalSec = (ms / 1000).round().clamp(0, 86400);
     final m = (totalSec ~/ 60).toString().padLeft(2, '0');
@@ -238,6 +341,18 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
             tooltip: 'Satélite / Mapa',
             icon: Icon(_satellite ? Icons.satellite : Icons.map_outlined),
             onPressed: () => setState(() => _satellite = !_satellite),
+          ),
+          IconButton(
+            tooltip: 'Baixar vídeo do voo (mapa + caminho)',
+            icon: _exportingVideo
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.download_for_offline_outlined,
+                    color: DjiTheme.djiGreen),
+            onPressed: _exportingVideo ? null : _exportFlightVideo,
           ),
           IconButton(
             tooltip: 'Excluir gravação',
@@ -364,6 +479,17 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                                 ),
                               ),
                             ),
+                          // Aviso de sensores: fica SOBRE o mapa, em posição fixa,
+                          // e não altera o tamanho da visualização nem do mapa
+                          // nem do painel (antes o chip entrava na linha de
+                          // métricas e "encolhia" o mapa quando aparecia).
+                          if (sample.sensorFaultMask != 0)
+                            Positioned(
+                              bottom: 10,
+                              left: 12,
+                              right: 12,
+                              child: _SensorFaultBanner(sample: sample),
+                            ),
                           Positioned(
                             top: 10,
                             right: 12,
@@ -443,18 +569,6 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                               _MetricChip('STS', '${sample.satellites}'),
                               _MetricChip('R/P/Y',
                                   '${sample.rollDeg.round()}°/${sample.pitchDeg.round()}°/${sample.yawDeg.round()}°'),
-                              if (sample.sensorFaultMask != 0)
-                                _MetricChip(
-                                  'Sensores',
-                                  [
-                                    if (sample.imuFailed) 'IMU',
-                                    if (sample.magFailed) 'MAG',
-                                    if (sample.baroFailed) 'BARO',
-                                    if (sample.gpsFailed) 'GPS',
-                                    if (sample.magCalNeeded) 'CAL',
-                                  ].join('/'),
-                                  color: DjiTheme.djiRed,
-                                ),
                             ],
                           ),
                           const SizedBox(height: 8),
@@ -522,6 +636,70 @@ class _FlightReplayScreenState extends State<FlightReplayScreen> {
                   ],
                 ),
     );
+  }
+}
+
+/// Faixa de aviso de sensores exibida SOBRE o mapa do replay.
+///
+/// Altura fixa e posicionada no rodapé do mapa: o mapa não muda de tamanho
+/// quando o aviso aparece (antes a tela "mexia" e o mapa encolhia um pouco).
+class _SensorFaultBanner extends StatelessWidget {
+  final FlightSample sample;
+  const _SensorFaultBanner({required this.sample});
+
+  @override
+  Widget build(BuildContext context) {
+    final faults = <String>[
+      if (sample.imuFailed) 'IMU',
+      if (sample.magFailed) 'MAG (bússola)',
+      if (sample.baroFailed) 'BARO (altitude)',
+      if (sample.gpsFailed) 'GPS',
+      if (sample.magCalNeeded) 'CAL MAG',
+    ];
+    if (faults.isEmpty) return const SizedBox.shrink();
+    return Container(
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xE62A0F12),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: DjiTheme.djiRed.withValues(alpha: 0.85)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded,
+              color: DjiTheme.djiRed, size: 16),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              'Sensor com falha neste trecho: ${faults.join(' • ')}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          Text(
+            _fmt(sample.elapsedMs),
+            style: const TextStyle(
+              color: DjiTheme.djiRed,
+              fontSize: 10.5,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  static String _fmt(int ms) {
+    final totalSec = (ms / 1000).round().clamp(0, 86400);
+    final m = (totalSec ~/ 60).toString().padLeft(2, '0');
+    final s = (totalSec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
   }
 }
 

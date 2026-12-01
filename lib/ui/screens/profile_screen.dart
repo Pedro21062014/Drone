@@ -58,6 +58,43 @@ class _ProfileScreenState extends State<ProfileScreen> {
       );
   }
 
+  /// Gera e salva o vídeo do voo (mapa + caminho) direto da lista de histórico.
+  Future<void> _exportFlightVideo(
+    BuildContext context,
+    DroneController ctrl,
+    FlightRecordSummary rec,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(
+        const SnackBar(
+          backgroundColor: Color(0xEB10131A),
+          duration: Duration(seconds: 3),
+          content: Text(
+            'Gerando o vídeo do voo (mapa + caminho)… pode levar alguns segundos.',
+            style: TextStyle(color: Colors.white, fontSize: 12),
+          ),
+        ),
+      );
+    String message;
+    try {
+      message = await ctrl.exportFlightVideo(rec);
+    } catch (e) {
+      message = 'Falha ao gerar o vídeo: $e';
+    }
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          backgroundColor: const Color(0xEB10131A),
+          duration: const Duration(seconds: 4),
+          content: Text(message,
+              style: const TextStyle(color: Colors.white, fontSize: 12)),
+        ),
+      );
+  }
+
   Future<void> _confirmDeleteRecord(
     BuildContext context,
     DroneController ctrl,
@@ -362,6 +399,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             builder: (_) => FlightReplayScreen(summary: rec),
                           ),
                         ),
+                      ),
+                      IconButton(
+                        tooltip: 'Baixar vídeo do voo (mapa + caminho)',
+                        icon: const Icon(Icons.download_for_offline_outlined,
+                            color: DjiTheme.djiGreen),
+                        onPressed: () => _exportFlightVideo(context, ctrl, rec),
                       ),
                       IconButton(
                         tooltip: 'Excluir gravação',
