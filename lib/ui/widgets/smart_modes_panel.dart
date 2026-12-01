@@ -122,7 +122,7 @@ class _SmartModesPanelState extends State<SmartModesPanel> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text('Distância Follow Me (com freio)',
+                const Text('Distância Follow Me (ré se ela vier)',
                     style: TextStyle(fontSize: 11, color: Colors.white70)),
                 Text('${ctrl.visualFollowDistanceMeters.round()} m',
                     style: const TextStyle(
@@ -138,6 +138,36 @@ class _SmartModesPanelState extends State<SmartModesPanel> {
               divisions: 13,
               onChanged: ctrl.setVisualFollowDistance,
             ),
+            // Status ao vivo do Follow Me: centralizando / seguindo / dando ré
+            if (isRunning)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Row(
+                  children: [
+                    Icon(
+                      ctrl.visualGuidance.isBackingUp
+                          ? Icons.keyboard_return
+                          : (ctrl.visualGuidance.isBraking
+                              ? Icons.front_hand
+                              : Icons.center_focus_strong),
+                      size: 14,
+                      color: ctrl.visualGuidance.isBackingUp
+                          ? DjiTheme.djiYellow
+                          : DjiTheme.djiGreen,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        ctrl.visualGuidance.statusLabel,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 10.5, color: Colors.white70),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
 
             // Distância e direção da Órbita
             Row(

@@ -98,6 +98,10 @@ class VisualTrackGuidance {
   final double approachSpeedMs;
   final String statusLabel;
 
+  /// `true` quando o alvo está vindo na direção do drone (fechamento real) e o
+  /// drone responde com ré para preservar a distância ajustada.
+  final bool isBackingUp;
+
   const VisualTrackGuidance({
     this.command = const ControlInput(),
     this.isBraking = false,
@@ -105,6 +109,7 @@ class VisualTrackGuidance {
     this.estimatedDistanceMeters,
     this.approachSpeedMs = 0.0,
     this.statusLabel = 'Aguardando alvo',
+    this.isBackingUp = false,
   });
 }
 
@@ -132,6 +137,9 @@ class VisualBodyTracker {
   double _smoothedApproachMs = 0.0;
   DateTime? _brakeLatchUntil;
   double _lastForwardPitch = 0.0;
+  int _backingAccumMs = 0;
+  int? _backingCooldownUntilMs;
+  int? _lastFollowEvalMs;
 
   // Estado do simulador (2 pessoas + 1 carro em movimento)
   double _simP1Cx = 0.44;
@@ -579,6 +587,9 @@ class VisualBodyTracker {
     _smoothedApproachMs = 0.0;
     _brakeLatchUntil = null;
     _lastForwardPitch = 0.0;
+    _backingAccumMs = 0;
+    _backingCooldownUntilMs = null;
+    _lastFollowEvalMs = null;
   }
 
   void resetAll() {
@@ -587,8 +598,20 @@ class VisualBodyTracker {
     _simLastStepAt = null;
   }
 
-  /// Calcula comandos de voo para Follow Me (linha reta + freio + altitude travada) ou Órbita visual.
-  /// Mantém `throttle = 0.0` para o drone não subir nem descer enquanto persegue o alvo.
+  /// Calcula comandos de voo para Follow Me (linha reta) ou Órbita visual.
+  ///
+  /// Regras do Follow Me (altitude sempre travada, `throttle = 0`):
+  /// - **Distância mantida:** o drone NÃO avança nem recua por variações pequenas
+  ///   (ruído de estimativa); ele só corrige quando a diferença passa da zona
+  ///   morta (~0.75 m ou 22% da distância ajustada).
+  /// - **Gira no eixo (yaw):** mantém a pessoa no centro da câmera, com o piso
+  ///   mínimo para vencer a zona morta de guinada do L900.
+  /// - **Ré quando ELA vem:** se a pessoa está se aproximando do drone, o drone
+  ///   recua (pitch negativo) para devolver a distância ajustada — com o recuo
+  ///   somado à guinada para continuar enquadrando.
+  /// - **Freio somente em risco real:** distância menor que o piso de segurança.
+  /// - **Ciclo de segurança da ré:** no máximo 5 s de ré a cada 8 s; depois o
+  ///   drone trava a ré por 3 s (segura a distância) e avisa o piloto.
   VisualTrackGuidance computeGuidance({
     required VisualTrackMode mode,
     required double targetDistanceMeters,
@@ -620,47 +643,111 @@ class VisualBodyTracker {
     _lastTargetEvalAt = now;
     _prevTargetDistMeters = currDist;
 
-    // 1. Alinhamento horizontal (Yaw) para manter o corpo/carro no centro (linha reta!)
+    // 1. Giro no eixo (Yaw): mantém a pessoa centralizada no quadro.
+    //    Piso mínimo de 0.20 para vencer a zona morta de guinada do L900.
     final errX = target.centerX - 0.5;
+    final inYawDeadband = errX.abs() <= 0.03;
     double yawCmd = 0.0;
-    if (errX.abs() > 0.04) {
-      final rawYaw = errX * 1.55;
-      yawCmd = (errX.sign * math.max(0.16, rawYaw.abs())).clamp(-0.65, 0.65);
+    if (!inYawDeadband) {
+      final rawYaw = errX * 1.70;
+      yawCmd = (errX.sign * math.max(0.20, rawYaw.abs())).clamp(-0.70, 0.70);
     }
 
-    // 2. Altitude travada (throttle = 0): o drone mantém a altura atual para só perseguir
+    // 2. Altitude travada (throttle = 0): mantém a altura atual do drone.
     const double throttleCmd = 0.0;
 
-    // 3. Controle longitudinal (Pitch):
-    // - Só voa para trás por segurança real (zona de colisão ou aproximação rápida)
-    // - Nunca dá ré ao iniciar mais perto que 4m/2m se o alvo estiver parado
-    // - Garante piso mínimo >= 0.24 no avanço para vencer a zona morta do L900
-    final safetyFloorMeters = math.min(1.35, targetDistanceMeters * 0.62);
+    // 3. Controle longitudinal (Pitch) com zona morta real e ré quando ela vem.
+    final safetyFloorMeters = math.min(1.35, targetDistanceMeters * 0.68);
+    // Avançar exige afastamento real; recuar é mais sensível (segurança).
+    final deadband = math.max(0.75, targetDistanceMeters * 0.22);
+    final backwardDeadband = math.max(0.40, targetDistanceMeters * 0.10);
     final distErr = currDist - targetDistanceMeters;
+    // "Vindo na direção do drone": fechamento forte OU já colou na distância.
+    final closingTowardDrone = _smoothedApproachMs > 0.45;
+    // Condição "pessoa vem na direção do drone".
+    final wantsBackingUp = currDist >= safetyFloorMeters &&
+        ((distErr < -backwardDeadband) ||
+            (closingTowardDrone && distErr < 0.45) ||
+            (_smoothedApproachMs > 0.90 && distErr < 0.75));
+
+    final nowMs = now.millisecondsSinceEpoch;
+
+    // Limite de ré (duty cycle): no máximo 5 s de ré a cada 8 s. Depois disso o
+    // drone trava a ré por 3 s e só segura a distância — proteção contra recuar
+    // sem fim se a pessoa continuar caminhando na direção dele.
+    if (wantsBackingUp) {
+      if (_backingAccumMs == 0 || _lastFollowEvalMs == null) {
+        // inicio do ciclo
+      }
+      final elapsed = _lastFollowEvalMs == null
+          ? 0
+          : (nowMs - _lastFollowEvalMs!).clamp(0, 500);
+      if (_backingCooldownUntilMs != null && nowMs < _backingCooldownUntilMs!) {
+        // em cooldown: não recua
+      } else {
+        _backingCooldownUntilMs = null;
+        _backingAccumMs += elapsed;
+        if (_backingAccumMs >= 5000) {
+          _backingAccumMs = 0;
+          _backingCooldownUntilMs = nowMs + 3000;
+        }
+      }
+    } else {
+      // sem intenção de ré: esfria o acumulador (recupera 1s de ré por 2s livre)
+      final elapsed = _lastFollowEvalMs == null
+          ? 0
+          : (nowMs - _lastFollowEvalMs!).clamp(0, 500);
+      _backingAccumMs = math.max(0, _backingAccumMs - elapsed ~/ 2);
+      if (_backingCooldownUntilMs != null && nowMs >= _backingCooldownUntilMs!) {
+        _backingCooldownUntilMs = null;
+      }
+    }
+    _lastFollowEvalMs = nowMs;
+
+    final retreatBlocked = wantsBackingUp &&
+        _backingCooldownUntilMs != null &&
+        nowMs < _backingCooldownUntilMs!;
+    final holdingAfterMaxRetreat = retreatBlocked && distErr < 0;
+    final activeBacking = wantsBackingUp && !retreatBlocked;
+
     double pitchCmd = 0.0;
     bool braking = false;
 
     if (currDist < safetyFloorMeters) {
+      // Proteção anticolisão: alvo praticamente encostando.
       braking = true;
       pitchCmd =
-          ((currDist - safetyFloorMeters) * 0.45 - 0.22).clamp(-0.55, -0.22);
+          ((currDist - safetyFloorMeters) * 0.45 - 0.22).clamp(-0.60, -0.24);
       _brakeLatchUntil = now.add(const Duration(milliseconds: 220));
-    } else if ((_lastForwardPitch > 0.14 &&
-            _smoothedApproachMs > 0.50 &&
-            distErr < 0.90) ||
-        (_smoothedApproachMs > 0.85 && distErr < 0.85) ||
-        (_smoothedApproachMs > 0.45 && currDist < targetDistanceMeters - 0.55)) {
-      braking = true;
-      _brakeLatchUntil = now.add(const Duration(milliseconds: 240));
-      pitchCmd = (-0.22 - _smoothedApproachMs * 0.18).clamp(-0.55, -0.22);
+    } else if (activeBacking) {
+      // A pessoa veio na direção do drone: ré proporcional ao fechamento,
+      // sempre somada à guinada para continuar com ela no centro do quadro.
+      _brakeLatchUntil = null;
+      final reserve = (targetDistanceMeters - distErr).clamp(
+        deadband,
+        targetDistanceMeters,
+      );
+      final proportional = ((currDist - reserve) * 0.42).abs();
+      // Soma o embalo: se estávamos avançando, a ré precisa ser mais firme.
+      final bySpeed =
+          _smoothedApproachMs * 0.20 + (_lastForwardPitch > 0.14 ? 0.06 : 0.0);
+      pitchCmd =
+          -(math.max(0.22, math.max(proportional, bySpeed))).clamp(0.22, 0.60);
+    } else if (distErr < -(backwardDeadband + 0.15) &&
+        _smoothedApproachMs > 0.25) {
+      // Colou no drone e continua vindo: ré curta para reabrir a distância.
+      _brakeLatchUntil = null;
+      pitchCmd = (-0.22 - _smoothedApproachMs * 0.12).clamp(-0.55, -0.22);
     } else if (_brakeLatchUntil != null &&
         now.isBefore(_brakeLatchUntil!) &&
-        distErr <= 0.50) {
+        distErr <= 0.35) {
       braking = true;
       pitchCmd = -0.22;
-    } else if (distErr > 0.35) {
+    } else if (distErr > deadband) {
+      // Pessoa se afastou de verdade: avança com piso para vencer a zona morta.
       _brakeLatchUntil = null;
-      double forward = (0.24 + (distErr - 0.35) * 0.14).clamp(0.24, 0.68);
+      double forward =
+          (0.24 + (distErr - deadband) * 0.16).clamp(0.24, 0.68);
       if (errX.abs() > 0.28) {
         forward = (forward * 0.65).clamp(0.18, 0.48);
       }
@@ -669,11 +756,13 @@ class VisualBodyTracker {
       }
       pitchCmd = forward;
     } else {
+      // Distância mantida dentro da zona morta: só enquadra (yaw), sem ré/avanço.
       _brakeLatchUntil = null;
       pitchCmd = 0.0;
     }
 
     _lastForwardPitch = pitchCmd > 0 ? pitchCmd : 0.0;
+
     final kindLabel = target.category == TrackTargetCategory.car ? 'carro' : 'alvo';
 
     if (mode == VisualTrackMode.orbit) {
@@ -687,6 +776,7 @@ class VisualBodyTracker {
           yaw: yawCmd,
         ),
         isBraking: braking,
+        isBackingUp: pitchCmd < 0 && !braking,
         targetVisible: true,
         estimatedDistanceMeters: currDist,
         approachSpeedMs: _smoothedApproachMs,
@@ -704,14 +794,21 @@ class VisualBodyTracker {
         yaw: yawCmd,
       ),
       isBraking: braking,
+      isBackingUp: pitchCmd < 0 && !braking,
       targetVisible: true,
       estimatedDistanceMeters: currDist,
       approachSpeedMs: _smoothedApproachMs,
       statusLabel: braking
           ? 'FREANDO p/ não bater (${currDist.toStringAsFixed(1)}m)'
-          : (pitchCmd > 0.05
-              ? 'Seguindo $kindLabel em linha reta (${currDist.toStringAsFixed(1)}m -> ${targetDistanceMeters.round()}m)'
-              : 'Mantendo altura e ${currDist.toStringAsFixed(1)}m'),
+          : (pitchCmd < -0.05
+              ? 'Dando ré: $kindLabel vindo (${currDist.toStringAsFixed(1)}m -> ${targetDistanceMeters.round()}m)'
+              : (holdingAfterMaxRetreat
+                  ? 'Ré máxima atingida — afaste-se do drone (${currDist.toStringAsFixed(1)}m)'
+                  : (pitchCmd > 0.05
+                      ? 'Seguindo $kindLabel em linha reta (${currDist.toStringAsFixed(1)}m -> ${targetDistanceMeters.round()}m)'
+                      : (inYawDeadband
+                          ? 'Centralizado em $kindLabel a ${currDist.toStringAsFixed(1)}m (altura fixa)'
+                          : 'Centralizando $kindLabel a ${currDist.toStringAsFixed(1)}m (altura fixa)')))),
     );
   }
 }

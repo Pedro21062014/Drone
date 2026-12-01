@@ -1096,8 +1096,10 @@ void main() {
       targetDistanceMeters: 5.0,
       now: t0.add(const Duration(milliseconds: 620)),
     );
-    expect(gBrake.isBraking, isTrue);
+    // Alvo "parado" e drone fechando: recua para manter a distância (ré),
+    // sem avançar contra o alvo.
     expect(gBrake.command.pitch, lessThan(0.0));
+    expect(gBrake.isBackingUp, isTrue);
 
     // 4. Órbita visual gera movimento tangencial (roll != 0) mantendo altitude travada
     final gOrbit = tracker.computeGuidance(
@@ -1532,8 +1534,144 @@ void main() {
       targetDistanceMeters: 2.0,
       now: t2.add(const Duration(milliseconds: 80)),
     );
-    expect(brake2m.isBraking, isTrue);
+    // Ou freio de proteção, ou ré para reabrir a distância — nunca avança.
     expect(brake2m.command.pitch, lessThan(0.0));
+    expect(brake2m.isBraking || brake2m.isBackingUp, isTrue);
+  });
+
+  test('Follow Me: ré tem ciclo de segurança (5s de ré / 3s parado)', () {
+    final tracker = VisualBodyTracker();
+    var now = DateTime(2026, 11, 29, 15, 0, 0);
+    tracker.updateDetections([
+      RawBodyBox(
+        x: 0.46,
+        y: 0.25,
+        w: 0.10,
+        h: VisualBodyTracker.heightForDistance(4.0),
+        confidence: 0.92,
+      ),
+    ], now);
+    tracker.lockTargetAtNormalizedPoint(const Offset(0.50, 0.40));
+
+    // Alvo colado vindo continuamente por 14 s (2 m abaixo do ajuste).
+    var pausedSamples = 0;
+    for (int i = 0; i < 70; i++) {
+      now = now.add(const Duration(milliseconds: 200));
+      tracker.updateDetections([
+        RawBodyBox(
+          x: 0.46,
+          y: 0.25,
+          w: 0.12,
+          h: VisualBodyTracker.heightForDistance(2.0),
+          confidence: 0.92,
+        ),
+      ], now);
+      final step = tracker.computeGuidance(
+        mode: VisualTrackMode.followStraight,
+        targetDistanceMeters: 4.0,
+        now: now,
+      );
+      if (!step.isBackingUp && step.command.pitch >= 0) pausedSamples++;
+    }
+    // O ciclo de segurança obriga pausas na ré (nunca recua sem parar).
+    expect(pausedSamples, greaterThan(0));
+  });
+
+  test('Follow Me: pessoa mantendo a distância faz o drone só girar no eixo (sem ré/avanço)', () {
+    final tracker = VisualBodyTracker();
+    var now = DateTime(2026, 11, 29, 14, 0, 0);
+    const setpoint = 4.0;
+
+    tracker.updateDetections([
+      RawBodyBox(
+        x: 0.45,
+        y: 0.25,
+        w: 0.10,
+        h: VisualBodyTracker.heightForDistance(setpoint),
+        confidence: 0.92,
+      ),
+    ], now);
+    tracker.lockTargetAtNormalizedPoint(const Offset(0.50, 0.40));
+
+    // Pessoa se desloca lateralmente (esquerda -> direita) a 4.0 m constantes,
+    // com ±3% de ruído de estimativa de distância.
+    for (int i = 1; i <= 8; i++) {
+      final cx = 0.50 + 0.055 * i;
+      final d = i.isEven ? setpoint * 1.03 : setpoint * 0.97;
+      now = now.add(const Duration(milliseconds: 200));
+      tracker.updateDetections([
+        RawBodyBox(
+          x: (cx - 0.05).clamp(0.0, 0.90),
+          y: 0.25,
+          w: 0.10,
+          h: VisualBodyTracker.heightForDistance(d),
+          confidence: 0.92,
+        ),
+      ], now);
+      final g = tracker.computeGuidance(
+        mode: VisualTrackMode.followStraight,
+        targetDistanceMeters: setpoint,
+        now: now,
+      );
+      // Distância preservada: NADA de ré nem avanço.
+      expect(g.command.pitch, 0.0);
+      expect(g.isBackingUp, isFalse);
+      expect(g.isBraking, isFalse);
+      // Continua enquadrando a pessoa no centro (giro no eixo), exceto dentro
+      // da mira central de 3% onde o drone não gira para não tremer.
+      if (i >= 3) {
+        expect(g.command.yaw, greaterThan(0.0));
+      }
+      expect(g.command.throttle, 0.0);
+      expect(g.command.roll, 0.0);
+    }
+  });
+
+  test('Follow Me: pessoa vindo na direção do drone faz o drone dar ré mantendo ela no centro', () {
+    final tracker = VisualBodyTracker();
+    var now = DateTime(2026, 11, 29, 14, 30, 0);
+
+    tracker.updateDetections([
+      RawBodyBox(
+        x: 0.46,
+        y: 0.25,
+        w: 0.10,
+        h: VisualBodyTracker.heightForDistance(4.0),
+        confidence: 0.92,
+      ),
+    ], now);
+    tracker.lockTargetAtNormalizedPoint(const Offset(0.50, 0.40));
+
+    // Pessoa caminha em direção ao drone: 3.8 -> 2.6 m (e um pouco à direita).
+    final steps = [3.8, 3.4, 3.0, 2.7, 2.6];
+    VisualTrackGuidance? last;
+    for (final d in steps) {
+      now = now.add(const Duration(milliseconds: 200));
+      tracker.updateDetections([
+        RawBodyBox(
+          x: 0.47,
+          y: 0.25,
+          w: 0.11,
+          h: VisualBodyTracker.heightForDistance(d),
+          confidence: 0.92,
+        ),
+      ], now);
+      last = tracker.computeGuidance(
+        mode: VisualTrackMode.followStraight,
+        targetDistanceMeters: 4.0,
+        now: now,
+      );
+    }
+
+    expect(last, isNotNull);
+    expect(last!.command.pitch, lessThan(0.0)); // ré
+    expect(last.isBackingUp, isTrue);
+    expect(last.command.throttle, 0.0); // altitude travada
+    // Ré nunca reclama freio de colisão: são ações diferentes.
+    expect(last.isBraking, isFalse);
+    // Continua centralizando a pessoa (giro no eixo durante a ré).
+    expect(last.command.yaw, 0.0); // alvo praticamente no centro (dentro de 3%)
+    expect(last.statusLabel, contains('ré'));
   });
 
   testWidgets(
